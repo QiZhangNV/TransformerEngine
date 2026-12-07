@@ -30,9 +30,8 @@ from ...ep import (
 from ...distributed_weight import is_distributed_weight
 from ...quantization import Recipe
 from ...tensor.mxfp8_tensor import MXFP8Quantizer
-from ...tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 from ...tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
-from ...utils import clear_tensor_data, get_device_compute_capability, mark_grouped_tensor
+from ...utils import clear_tensor_data, mark_grouped_tensor
 from ..basic import (
     GroupedLinear,
     MoeCombine,
@@ -50,7 +49,6 @@ from .grouped_mlp import (
     GroupedMLP_CuTeGEMMGLU,
     GroupedMLP_CuTeGEMMGLUBf16,
     _bf16_packed_weight,
-    _bf16_wgrad_fn_factory,
     _compute_grad_params,
     _deterministic_algorithms_required,
     validate_grouped_mlp_dims,
@@ -139,16 +137,11 @@ class FusedMoE(FusedOperation):
             for key in (OUTPUT_BUFFER_KEY, GRAD_INPUT_BUFFER_KEY)
         ):
             raise ValueError("FusedMoE allocates its outputs and gradients; it takes no buffers.")
-        fc2_op = self.basic_ops[3]
         topk_idx, topk_weights = basic_op_extra_inputs[0]
 
         backward = any(ctx.requires_grad for ctx in basic_op_ctxs)
-        self._check_runtime_support(backward)
+        self._check_runtime_support()
         buffer = validate_ep_buffer("FusedMoE", self.basic_ops[0].config, self.basic_ops[0].buffer)
-        if buffer.tokens_per_expert.dtype != torch.int64:
-            raise TypeError(
-                f"FusedMoE needs int64 tokens_per_expert, got {buffer.tokens_per_expert.dtype}."
-            )
         input_shape = _validate_dispatch_input(input_, buffer)
         _validate_routing_inputs(topk_idx, topk_weights, device=buffer.device)
         if topk_idx.dtype not in (torch.int32, torch.int64):
@@ -164,49 +157,28 @@ class FusedMoE(FusedOperation):
         operands = self._operands
         device = buffer.device
         hidden = buffer.hidden_dim
-        ffn = fc2_op.in_features
-        topk_idx = _require_contiguous(topk_idx, "topk_idx")
-        topk_weights = _require_contiguous(topk_weights, "topk_weights")
         tokens_per_expert = buffer.tokens_per_expert
-        # Int64 expert layout the GEMMs read: expert 0's start (0), then each expert's padded row
-        # end. One element of front padding keeps the row ends (expert_token_offsets[1:]) 16-byte
-        # aligned.
+        # Expert layout the GEMMs read: expert 0's start (0), then each expert's padded row end. One
+        # element of front padding keeps the row ends (expert_token_offsets[1:]) 16-byte aligned.
         expert_token_offsets = torch.empty(
             buffer.num_local_experts + 2, dtype=torch.int64, device=device
         )[1:]
-        if buffer.eager:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "Eager FusedMoE reads the recv total on the host and cannot be captured in a"
-                    " CUDA graph; bootstrap EP with recv_capacity_per_rank."
-                )
-            # The prepare writes the recv total to pinned host memory. Launch it first so the
-            # weight and input preparation below overlaps it; only the total read waits.
-            tex.ep_prepare(
-                buffer.handle_mem, topk_idx, tokens_per_expert, buffer.top_k, buffer.alignment,
-                buffer.total_recv_tokens, expert_token_offsets[:-1],
-            )  # fmt: skip
-            prepared = torch.cuda.Event()
-            prepared.record()
+        if buffer.eager and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "Eager FusedMoE reads the recv total on the host and cannot be captured in a"
+                " CUDA graph; bootstrap EP with recv_capacity_per_rank."
+            )
         w1, w2 = (self._weight_operands(idx, backward) for idx in (1, 3))
         tokens, symm_input = operands.dispatch_input(_require_contiguous(input_, "input"), device)
 
-        if buffer.eager:
-            # Size the recv rows in whole buckets, so the number of compiled GEMMs stays bounded.
-            prepared.synchronize()
-            total = int(buffer.total_recv_tokens.item())
-            rows = max(-(-total // _EAGER_ROW_BUCKET), 1) * _EAGER_ROW_BUCKET
-            total_recv_tokens = None
-        else:
-            rows = buffer.recv_capacity_per_rank
-            total_recv_tokens = buffer.total_recv_tokens
-        recv_tokens, gemm_out, act_out = operands.recv_buffers(rows, hidden, ffn, device)
-        recv_weights = torch.empty(rows, dtype=torch.float32, device=device)
-        tex.ep_dispatch_gemm_fwd(
+        # Eager sizes the recv rows in whole buckets, so the number of compiled GEMMs stays bounded.
+        recv_tokens, recv_weights, gemm_out, act_out = tex.ep_dispatch_gemm_fwd(
             buffer.handle_mem, topk_idx, tokens, topk_weights, operands.forward_weight(w1),
-            recv_tokens, recv_weights, tokens_per_expert, expert_token_offsets, gemm_out, act_out,
-            buffer.top_k, buffer.alignment, total_recv_tokens, symm_input=symm_input,
+            tokens_per_expert, expert_token_offsets, buffer.top_k, buffer.alignment,
+            buffer.total_recv_tokens, buffer.recv_capacity_per_rank, _EAGER_ROW_BUCKET,
+            *operands.recv_quantizers(), symm_input=symm_input,
         )  # fmt: skip
+        rows = gemm_out.shape[0]
         expert_out = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
         result = torch.empty(buffer.num_local_tokens, hidden, dtype=torch.bfloat16, device=device)
         tex.ep_combine_gemm_fwd(
@@ -223,7 +195,7 @@ class FusedMoE(FusedOperation):
         )
         return result, [(tokens_per_expert, recv_weights), (), (), (), ()]
 
-    def _check_runtime_support(self, backward: bool) -> None:
+    def _check_runtime_support(self) -> None:
         """Raise for a setting that can change between calls and the GEMMs do not support."""
         # TODO(phuonguyen): revisit once non-BF16 compute dtypes are supported.
         if torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") != torch.bfloat16:
@@ -234,23 +206,6 @@ class FusedMoE(FusedOperation):
                 "FusedMoE does not support delayed weight gradient computation"
                 " (delay_wgrad_compute)."
             )
-        config = self.basic_ops[0].config
-        if (
-            backward
-            and self._mxfp8
-            and get_device_compute_capability() == (10, 7)
-            and config.recv_capacity_per_rank == _TILE
-        ):
-            # Some SM 10.7 MXFP8 weight gradients need more than one receive tile; one into
-            # main_grad counts as added. Only a weight that gets a gradient runs such a kernel.
-            for fc in (fc1_op, fc2_op):
-                if fc.weight.requires_grad:
-                    reason = _mxfp8_wgrad_unsupported_reason(
-                        fc.out_features, fc.in_features, config.num_local_experts,
-                        fc._accumulate_into_main_grad,
-                    )  # fmt: skip
-                    if reason is not None:
-                        raise RuntimeError(f"FusedMoE is not supported: {reason}.")
 
     def _save_for_backward(
         self, basic_op_ctxs, buffer, row_tensors, other_tensors, topk_weights, expert_token_offsets
@@ -273,11 +228,7 @@ class FusedMoE(FusedOperation):
                     for slot in wgrad_inputs:
                         row_tensors[slot] = None
             # Paged stashing keeps only the received rows of each row-sized tensor.
-            saved_rows = [t for t in row_tensors if t is not None]
-            mark_grouped_tensor(*saved_rows)
-            num_tokens = expert_token_offsets[-1:]
-            for tensor in saved_rows:
-                tensor.grouped_tensor_num_tokens = num_tokens
+            mark_grouped_tensor(*(t for t in row_tensors if t is not None))
             # CPU offload takes the activations, as the unfused ops do, not the routing weights.
             # The weight copies saved for backward stay on the GPU, as in TE modules.
             if is_cpu_offload_enabled():
@@ -312,233 +263,109 @@ class FusedMoE(FusedOperation):
         basic_op_grad_extra_outputs: list[tuple[Optional[torch.Tensor], ...]],
         **unused,
     ):
-        # A later op that also reads the dispatch's routing weights delivers their gradient here;
-        # fold it into the routing-weight gradient the dispatch backward scatters to topk_weights.
-        grad_recv_weights_extra = basic_op_grad_extra_outputs[0][1]
-        if self._mxfp8:
-            return self._backward_mxfp8(basic_op_ctxs, grad_output, grad_recv_weights_extra)
         _, fc1_op, _, fc2_op, _ = self.basic_ops
         dispatch_ctx, fc1_ctx, _, fc2_ctx, _ = basic_op_ctxs
-        recv_tokens, gemm_out, act_out, recv_weights = fc1_ctx.saved_tensors
+        operands = self._operands
+        saved = operands.backward_inputs(fc1_ctx.saved_tensors, (fc1_op, fc2_op))
         buffer = fc1_ctx.buffer
         device = buffer.device
-        num_groups = fc1_op.num_groups
         hidden = buffer.hidden_dim
         ffn = fc2_op.in_features
-        rows = gemm_out.shape[0]
+        rows = saved.gemm_out.shape[0]
         expert_token_offsets = fc1_ctx.expert_token_offsets
-        w1 = _bf16_weight(fc1_op, num_groups)
-        w2 = _bf16_weight(fc2_op, num_groups)
         grad_result = _bf16_grad_output(grad_output)
         num_tokens = grad_result.shape[0]
-        grad_params = functools.partial(
-            self._grad_params, device=device, expert_token_offsets=expert_token_offsets
+        grad_result, symm_input = operands.grad_input(grad_result, device)
+        grad_params = functools.partial(self._grad_params, device=device)
+
+        grad_expert_out, grad_gemm, act_columnwise = operands.backward_buffers(
+            rows, hidden, ffn, device, fc1_ctx.weight_requires_grad, fc2_ctx.weight_requires_grad
         )
-
-        grad_expert_out = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
-        grad_gemm = torch.empty(rows, 2 * ffn, dtype=torch.bfloat16, device=device)
         grad_recv_weights = torch.empty(rows, dtype=torch.float32, device=device)
-        fc2_grads = None
-        fc2_wgrad = _CallWgrad()
-        if fc2_ctx.weight_requires_grad:
-            fc2_grads = grad_params(fc2_op, fc2_ctx, act_out, None, "FC2", fc2_wgrad)
-        tex.ep_combine_gemm_bwd(
-            buffer.handle_mem, grad_result, gemm_out, recv_weights, expert_token_offsets, w2,
-            grad_expert_out, grad_gemm, grad_recv_weights, buffer.top_k, buffer.alignment,
-            buffer.topk_idx_dtype, deterministic=_deterministic_algorithms_required(), **fc2_wgrad,
-        )  # fmt: skip
-        if fc2_grads is None:
-            fc2_grads = grad_params(fc2_op, fc2_ctx, act_out, grad_expert_out, "FC2")
 
+        fc2_wgrad = _CallWgrad()
+        fc2_grads = grad_params(
+            fc2_op, fc2_ctx, saved.act_out if act_columnwise is None else act_columnwise, "FC2",
+            fc2_wgrad,
+        )  # fmt: skip
+        tex.ep_combine_gemm_bwd(
+            buffer.handle_mem, grad_result, saved.gemm_out, saved.recv_weights,
+            expert_token_offsets, saved.w2, grad_expert_out, grad_gemm, grad_recv_weights,
+            buffer.top_k, buffer.alignment, buffer.topk_idx_dtype, act_out=act_columnwise,
+            symm_input=symm_input, deterministic=_deterministic_algorithms_required(), **fc2_wgrad,
+        )  # fmt: skip
+
+        # A later op that also reads the dispatch's routing weights delivers their gradient here;
+        # fold it into the routing-weight gradient the dispatch backward scatters to topk_weights.
         # The reverse dispatch is a collective: every rank runs it, as a peer may need its gradient.
-        fc1_grads = None
+        grad_recv_weights_extra = basic_op_grad_extra_outputs[0][1]
         if grad_recv_weights_extra is not None:
             grad_recv_weights.add_(grad_recv_weights_extra.to(torch.float32))
         fc1_wgrad = _CallWgrad()
-        if fc1_ctx.weight_requires_grad:
-            fc1_grads = grad_params(fc1_op, fc1_ctx, recv_tokens, None, "FC1", fc1_wgrad)
+        fc1_grads = grad_params(
+            fc1_op, fc1_ctx,
+            operands.fc1_wgrad_input(saved.recv_tokens, rows, hidden, device)
+            if fc1_ctx.weight_requires_grad
+            else None,
+            "FC1", fc1_wgrad,
+        )  # fmt: skip
         grad_recv = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
         grad_tokens = torch.empty(num_tokens, hidden, dtype=torch.bfloat16, device=device)
         grad_topk = torch.empty(fc1_ctx.topk_weights_shape, dtype=torch.float32, device=device)
         tex.ep_dispatch_gemm_bwd(
-            buffer.handle_mem, grad_gemm, grad_recv_weights, expert_token_offsets, w1,
+            buffer.handle_mem, grad_gemm, grad_recv_weights, expert_token_offsets, saved.w1,
             grad_recv, grad_tokens, grad_topk, buffer.top_k, buffer.alignment,
             buffer.topk_idx_dtype, **fc1_wgrad,
         )  # fmt: skip
         if not dispatch_ctx.requires_grad:
             grad_tokens = grad_topk = None
 
-        if fc1_grads is None:
-            fc1_grads = grad_params(fc1_op, fc1_ctx, recv_tokens, grad_gemm, "FC1")
-
-        clear_tensor_data(recv_tokens, act_out)
-        return self._finish_backward(grad_tokens, grad_topk, fc1_grads, fc2_grads)
-
-    def _grad_params(
-        self, fc_op, ctx, grouped_x, grouped_dy, label, wgrad_args=None, *, device,
-        expert_token_offsets,
-    ):  # fmt: skip
-        """Parameter gradients of ``fc_op``, in registration order. With ``wgrad_args`` the weight
-        gradient is computed by the backward call, and ``grouped_x`` is its input, recorded there;
-        otherwise it is computed here from ``grouped_x`` and ``grouped_dy``. A frozen weight reads
-        neither."""
-        num_groups = fc_op.num_groups
-        shape = (fc_op.out_features, fc_op.in_features)
-        mxfp8 = self._mxfp8
-        wgrad_kernel_fn = offsets = factory = None
-        if ctx.weight_requires_grad:
-            kernel_class = GroupedMLP_CuTeGEMMGLU if mxfp8 else GroupedMLP_CuTeGEMMGLUBf16
-            wgrad_kernel_fn = kernel_class.grouped_gemm_wgrad_kernel()
-            if wgrad_args is not None:
-                factory = wgrad_args.gemm_fn_factory(num_groups, shape)
-            else:
-                offsets = expert_token_offsets[1:]
-                if not mxfp8:
-                    factory = _bf16_wgrad_fn_factory(
-                        weight_shape=shape, offsets=offsets, wgrad_kernel_fn=wgrad_kernel_fn,
-                        single_grouped_weight=True, num_groups=num_groups,
-                    )  # fmt: skip
-        grads = _compute_grad_params(
-            fc_op=fc_op, ctx=ctx, num_groups=num_groups, weight_shape=shape,
-            grouped_x=grouped_x, grouped_dy=grouped_dy, dtype=torch.bfloat16, device=device,
-            bias_grads=None, bias_grad_packed=None, label=label,
-            cudnn_wgrad_kernel_fn=wgrad_kernel_fn, use_nvfp4=False,
-            data_dtype=torch.float8_e4m3fn if mxfp8 else torch.bfloat16,
-            scale_view_dtype=torch.float8_e8m0fnu if mxfp8 else None,
-            sf_vec_size=_SF_VEC if mxfp8 else None,
-            offsets=offsets, use_dense_single_group=False, wgrad_gemm_fn_factory=factory,
-        )  # fmt: skip
-        if wgrad_args is not None and ctx.weight_requires_grad:
-            wgrad_args.require_recorded()
-        return grads
-
-    @staticmethod
-    def _finish_backward(grad_tokens, grad_topk, fc1_grads, fc2_grads):
-        """Return the gradients; the routing-weight gradient is part of the dispatch's
-        ``topk_weights`` gradient."""
+        operands.release(saved)
+        # The routing-weight gradient is part of the dispatch's ``topk_weights`` gradient.
         return (
             grad_tokens,
             [(), fc1_grads, (), fc2_grads, ()],
             [(None, grad_topk), (None,), (None,), (None,), (None,)],
         )
 
-    def _backward_mxfp8(self, basic_op_ctxs, grad_output, grad_recv_weights_extra=None):
-        """Backward with MXFP8 GEMMs and EP transport."""
-        _, fc1_op, _, fc2_op, _ = self.basic_ops
-        dispatch_ctx, fc1_ctx, _, fc2_ctx, _ = basic_op_ctxs
-        operands = self._operands
-        (
-            recv_data, recv_scale, gemm_out, recv_weights, w1_col, w1_col_scale, w2_col,
-            w2_col_scale,
-        ) = fc1_ctx.saved_tensors  # fmt: skip
-        recv_tokens = _make_mxfp8_storage(recv_data, recv_scale)
-        w1 = _make_mxfp8_storage(columnwise=(w1_col, w1_col_scale), swizzled=True)
-        w2 = _make_mxfp8_storage(columnwise=(w2_col, w2_col_scale), swizzled=True)
-        buffer = fc1_ctx.buffer
-        device = buffer.device
-        num_groups = fc1_op.num_groups
-        hidden = buffer.hidden_dim
-        ffn = fc2_op.in_features
-        rows = gemm_out.shape[0]
-        first_dims = buffer.tokens_per_expert
-        expert_token_offsets = fc1_ctx.expert_token_offsets
-        grad_result = _bf16_grad_output(grad_output)
-        num_tokens = grad_result.shape[0]
-        grad_result, symm_input = operands.grad_input(grad_result, device)
-
-        def empty(quantizer, cols):
-            return quantizer.make_empty((rows, cols), dtype=torch.bfloat16, device=device)
-
-        # The call writes the columnwise grad_expert_out for the FC2 weight gradient.
-        grad_expert_out = empty(
-            (
-                operands.combine_bwd_transport_columnwise
-                if fc2_ctx.weight_requires_grad
-                else operands.combine_bwd_transport
-            ),
-            hidden,
-        )
-        # The columnwise grad_gemm_out feeds the FC1 weight gradient and act_out the FC2 one, so
-        # the call writes neither for a frozen weight.
-        grad_gemm = empty(
-            operands.gemm_both if fc1_ctx.weight_requires_grad else operands.gemm_rowwise, 2 * ffn
-        )
-        act_col = empty(operands.gemm_columnwise, ffn) if fc2_ctx.weight_requires_grad else None
-        grad_recv_weights = torch.empty(rows, dtype=torch.float32, device=device)
-
-        grad_params = functools.partial(
-            self._grad_params, device=device, expert_token_offsets=expert_token_offsets
-        )
-
-        def grouped(cols, data, scale, col_data, col_scale):
-            # Expert slabs of a row-sized MXFP8 tensor with GEMM-swizzled scales.
-            return GroupedTensorStorage(
-                shape=(rows, cols), dtype=torch.bfloat16, num_tensors=num_groups,
-                quantizer=operands.gemm_both, data=data, columnwise_data=col_data.view(-1),
-                scale_inv=scale, columnwise_scale_inv=col_scale, first_dims=first_dims,
-                tensor_offsets=expert_token_offsets.long() * cols, with_gemm_swizzled_scales=True,
-            )  # fmt: skip
-
-        def fc1_grad_params(wgrad_args=None):
-            if not fc1_ctx.weight_requires_grad:
-                return grad_params(fc1_op, fc1_ctx, None, None, "FC1")
-            if wgrad_args is not None:
-                # The call writes the columnwise received rows from their rowwise copy.
-                x_col = empty(operands.gemm_columnwise, hidden)
-                # Its rowwise half keeps compact scales although the storage is marked swizzled.
-                wgrad_input = _make_mxfp8_storage(
-                    recv_data,
-                    recv_scale,
-                    columnwise=(x_col._columnwise_data, x_col._columnwise_scale_inv),
-                    swizzled=True,
-                )
-                return grad_params(fc1_op, fc1_ctx, wgrad_input, None, "FC1", wgrad_args)
-            grad_gemm_cols = grouped(
-                2 * ffn, grad_gemm._rowwise_data.view(-1), grad_gemm._rowwise_scale_inv.view(-1),
-                grad_gemm._columnwise_data, grad_gemm._columnwise_scale_inv.view(-1),
-            )  # fmt: skip
-            return grad_params(
-                fc1_op, fc1_ctx,
-                _with_columnwise_data(recv_tokens, first_dims, expert_token_offsets, operands),
-                grad_gemm_cols, "FC1",
-            )  # fmt: skip
-
-        fc2_wgrad = _CallWgrad()
-        if fc2_ctx.weight_requires_grad:
-            fc2_grads = grad_params(fc2_op, fc2_ctx, act_col, None, "FC2", fc2_wgrad)
-        else:
-            fc2_grads = grad_params(fc2_op, fc2_ctx, None, None, "FC2")
-        tex.ep_combine_gemm_bwd(
-            buffer.handle_mem, grad_result, gemm_out, recv_weights, expert_token_offsets, w2,
-            grad_expert_out, grad_gemm, grad_recv_weights, buffer.top_k, buffer.alignment,
-            buffer.topk_idx_dtype, act_out=act_col, symm_input=symm_input,
-            deterministic=_deterministic_algorithms_required(), **fc2_wgrad,
+    def _grad_params(self, fc_op, ctx, wgrad_input, label, wgrad_args, *, device):
+        """Parameter gradients of ``fc_op``, in registration order. The weight gradient is computed
+        by the backward call: ``wgrad_args`` records its operands, with ``wgrad_input`` as the
+        input. A frozen weight reads neither."""
+        num_groups = fc_op.num_groups
+        shape = (fc_op.out_features, fc_op.in_features)
+        mxfp8 = self._mxfp8
+        wgrad_kernel_fn = factory = None
+        if ctx.weight_requires_grad:
+            kernel_class = GroupedMLP_CuTeGEMMGLU if mxfp8 else GroupedMLP_CuTeGEMMGLUBf16
+            wgrad_kernel_fn = kernel_class.grouped_gemm_wgrad_kernel()
+            factory = wgrad_args.gemm_fn_factory(num_groups, shape)
+        grads = _compute_grad_params(
+            fc_op=fc_op, ctx=ctx, num_groups=num_groups, weight_shape=shape,
+            grouped_x=wgrad_input, grouped_dy=None, dtype=torch.bfloat16, device=device,
+            bias_grads=None, bias_grad_packed=None, label=label,
+            cudnn_wgrad_kernel_fn=wgrad_kernel_fn, use_nvfp4=False,
+            data_dtype=torch.float8_e4m3fn if mxfp8 else torch.bfloat16,
+            scale_view_dtype=torch.float8_e8m0fnu if mxfp8 else None,
+            sf_vec_size=_SF_VEC if mxfp8 else None,
+            offsets=None, use_dense_single_group=False, wgrad_gemm_fn_factory=factory,
         )  # fmt: skip
+        if ctx.weight_requires_grad:
+            wgrad_args.require_recorded()
+        return grads
 
-        # The reverse dispatch is a collective: every rank runs it, as a peer may need its gradient.
-        fc1_grads = None
-        if grad_recv_weights_extra is not None:
-            grad_recv_weights.add_(grad_recv_weights_extra.to(torch.float32))
-        fc1_wgrad = _CallWgrad()
-        if fc1_ctx.weight_requires_grad:
-            fc1_grads = fc1_grad_params(fc1_wgrad)
-        grad_recv = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
-        grad_tokens = torch.empty(num_tokens, hidden, dtype=torch.bfloat16, device=device)
-        grad_topk = torch.empty(fc1_ctx.topk_weights_shape, dtype=torch.float32, device=device)
-        # The columnwise grad_gemm_out is read only by the in-call weight gradient.
-        tex.ep_dispatch_gemm_bwd(
-            buffer.handle_mem, grad_gemm if fc1_wgrad else _rowwise_only(grad_gemm),
-            grad_recv_weights, expert_token_offsets, w1, grad_recv, grad_tokens, grad_topk,
-            buffer.top_k, buffer.alignment, buffer.topk_idx_dtype, **fc1_wgrad,
-        )  # fmt: skip
-        if not dispatch_ctx.requires_grad:
-            grad_tokens = grad_topk = None
 
-        if fc1_grads is None:
-            fc1_grads = fc1_grad_params()
+class _BackwardInputs(NamedTuple):
+    """Tensors the backward reads: the received rows, the FC1 output, the routing weights, the
+    activation output (BF16 only, for the FC2 weight gradient) and the GEMM operands of the
+    weights, columnwise for MXFP8."""
 
-        clear_tensor_data(recv_data, recv_scale)
-        return self._finish_backward(grad_tokens, grad_topk, fc1_grads, fc2_grads)
+    recv_tokens: Any
+    gemm_out: torch.Tensor
+    recv_weights: torch.Tensor
+    act_out: Optional[torch.Tensor]
+    w1: Any
+    w2: Any
 
 
 class _Bf16Operands:
@@ -557,19 +384,20 @@ class _Bf16Operands:
         return input_, False
 
     @staticmethod
+    def grad_input(grad, device):
+        """Backward combine input (the result gradient), as ``dispatch_input``."""
+        del device
+        return grad, False
+
+    @staticmethod
     def forward_weight(weight):
         """GEMM operand of a weight."""
         return weight
 
     @staticmethod
-    def recv_buffers(rows, hidden, ffn, device):
-        """Receive buffers of ``rows`` rows (the recv capacity, or the bucketed total in eager
-        mode): recv tokens, GEMM output and activation output."""
-        return (
-            torch.empty(rows, hidden, dtype=torch.bfloat16, device=device),
-            torch.empty(rows, 2 * ffn, dtype=torch.bfloat16, device=device),
-            torch.empty(rows, ffn, dtype=torch.bfloat16, device=device),
-        )
+    def recv_quantizers():
+        """Quantizers of the recv tokens and the activation output: none, as they are BF16."""
+        return None, None
 
     @staticmethod
     def combine_recv_weights(recv_weights):
@@ -583,6 +411,35 @@ class _Bf16Operands:
         del w1, w2, backward
         # The BF16 SwiGLU backward GEMM cannot write the SwiGLU output, so the FC2 wgrad reads it.
         return (recv_tokens, gemm_out, act_out, recv_weights), ()
+
+    @staticmethod
+    def backward_inputs(saved, fc_ops):
+        """Backward inputs from the saved tensors; the weights are read from ``fc_ops`` again."""
+        recv_tokens, gemm_out, act_out, recv_weights = saved
+        w1, w2 = (_bf16_weight(fc_op, fc_op.num_groups) for fc_op in fc_ops)
+        return _BackwardInputs(recv_tokens, gemm_out, recv_weights, act_out, w1, w2)
+
+    @staticmethod
+    def backward_buffers(rows, hidden, ffn, device, fc1_wgrad, fc2_wgrad):
+        """Buffers the backward calls write: the gradients of the FC2 input (expert output) and of
+        the FC1 output, and no columnwise activation."""
+        del fc1_wgrad, fc2_wgrad
+        return (
+            torch.empty(rows, hidden, dtype=torch.bfloat16, device=device),
+            torch.empty(rows, 2 * ffn, dtype=torch.bfloat16, device=device),
+            None,
+        )
+
+    @staticmethod
+    def fc1_wgrad_input(recv_tokens, rows, hidden, device):
+        """Input of the FC1 weight gradient."""
+        del rows, hidden, device
+        return recv_tokens
+
+    @staticmethod
+    def release(saved):
+        """Free the saved tensors the backward is done with."""
+        clear_tensor_data(saved.recv_tokens, saved.act_out)
 
 
 class _Mxfp8Operands:
@@ -627,13 +484,9 @@ class _Mxfp8Operands:
         """Rowwise MXFP8 operand of a weight."""
         return weight.rowwise
 
-    def recv_buffers(self, rows, hidden, ffn, device):
-        """MXFP8 recv tokens, BF16 GEMM output and MXFP8 activation output."""
-        return (
-            self.dispatch_transport.make_empty((rows, hidden), dtype=torch.bfloat16, device=device),
-            torch.empty(rows, 2 * ffn, dtype=torch.bfloat16, device=device),
-            self.gemm_rowwise.make_empty((rows, ffn), dtype=torch.bfloat16, device=device),
-        )
+    def recv_quantizers(self):
+        """Quantizers of the MXFP8 recv tokens and activation output."""
+        return self.dispatch_transport, self.gemm_rowwise
 
     @staticmethod
     def combine_recv_weights(recv_weights):
@@ -660,6 +513,57 @@ class _Mxfp8Operands:
             if backward
             else ()
         )
+
+    @staticmethod
+    def backward_inputs(saved, fc_ops):
+        """Backward inputs from the saved tensors, which hold the columnwise weights."""
+        del fc_ops
+        (
+            recv_data, recv_scale, gemm_out, recv_weights, w1_col, w1_col_scale, w2_col,
+            w2_col_scale,
+        ) = saved  # fmt: skip
+        return _BackwardInputs(
+            _make_mxfp8_storage(recv_data, recv_scale),
+            gemm_out,
+            recv_weights,
+            None,
+            _make_mxfp8_storage(columnwise=(w1_col, w1_col_scale), swizzled=True),
+            _make_mxfp8_storage(columnwise=(w2_col, w2_col_scale), swizzled=True),
+        )
+
+    def backward_buffers(self, rows, hidden, ffn, device, fc1_wgrad, fc2_wgrad):
+        """Buffers the backward calls write: the gradients of the FC2 input (expert output) and of
+        the FC1 output, and the columnwise activation for the FC2 weight gradient. The columnwise
+        parts are the operands of the weight gradients, so a frozen weight does not get them."""
+
+        def empty(quantizer, cols):
+            return quantizer.make_empty((rows, cols), dtype=torch.bfloat16, device=device)
+
+        return (
+            empty(
+                self.combine_bwd_transport_columnwise if fc2_wgrad else self.combine_bwd_transport,
+                hidden,
+            ),
+            empty(self.gemm_both if fc1_wgrad else self.gemm_rowwise, 2 * ffn),
+            empty(self.gemm_columnwise, ffn) if fc2_wgrad else None,
+        )
+
+    def fc1_wgrad_input(self, recv_tokens, rows, hidden, device):
+        """Input of the FC1 weight gradient: the received rows, whose columnwise data the call
+        writes from their rowwise copy. The rowwise half keeps compact scales although the storage
+        is marked swizzled."""
+        x_col = self.gemm_columnwise.make_empty((rows, hidden), dtype=torch.bfloat16, device=device)
+        return _make_mxfp8_storage(
+            recv_tokens._rowwise_data,
+            recv_tokens._rowwise_scale_inv,
+            columnwise=(x_col._columnwise_data, x_col._columnwise_scale_inv),
+            swizzled=True,
+        )
+
+    @staticmethod
+    def release(saved):
+        """Free the saved tensors the backward is done with."""
+        clear_tensor_data(saved.recv_tokens._rowwise_data, saved.recv_tokens._rowwise_scale_inv)
 
 
 def _require_contiguous(tensor: torch.Tensor, name: str) -> torch.Tensor:
@@ -729,31 +633,6 @@ def _make_mxfp8_storage(
         rowwise, rowwise_scale_inv, col_data, col_scale, DType.kFloat8E4M3, None, swizzled,
         fake_dtype=torch.bfloat16,
     )  # fmt: skip
-
-
-def _rowwise_only(tensor: MXFP8TensorStorage) -> MXFP8TensorStorage:
-    """The rowwise part of an MXFP8 storage."""
-    return MXFP8TensorStorage(
-        tensor._rowwise_data, tensor._rowwise_scale_inv, None, None, tensor._fp8_dtype, None,
-        tensor._with_gemm_swizzled_scales, fake_dtype=torch.bfloat16,
-    )  # fmt: skip
-
-
-def _with_columnwise_data(recv_tokens, first_dims, expert_token_offsets, operands):
-    """Expert slabs of received MXFP8 rows with compact scales, given the columnwise data and
-    GEMM-swizzled scales of the weight gradient."""
-    rows, hidden = recv_tokens._rowwise_data.shape
-    grouped = GroupedTensorStorage(
-        shape=(rows, hidden), dtype=torch.bfloat16, num_tensors=first_dims.numel(),
-        quantizer=operands.dispatch_transport, data=recv_tokens._rowwise_data.view(-1),
-        scale_inv=recv_tokens._rowwise_scale_inv.view(-1), first_dims=first_dims,
-        tensor_offsets=expert_token_offsets.long() * hidden,
-    )  # fmt: skip
-    tex.group_requantize_inplace(
-        grouped, operands.gemm_both, first_dims.numel(), first_dims, DType.kBFloat16,
-        tensor_offsets=grouped.tensor_offsets,
-    )  # fmt: skip
-    return grouped
 
 
 def _mxfp8_weight_operands(
@@ -910,24 +789,6 @@ def _moe_overlap_unsupported_reason(
         return "needs BF16 weights"
     if primary_weights_in_fp8 and recipe is None:
         return "quantized weight parameters need the MXFP8BlockScaling recipe"
-    return None
-
-
-@functools.lru_cache(maxsize=None)
-def _mxfp8_wgrad_unsupported_reason(
-    out_features: int, in_features: int, num_local_experts: int, accumulate: bool
-) -> Optional[str]:
-    """Why the MXFP8 weight-gradient kernel of one receive tile does not build, or ``None``."""
-    from ....common.CuTeDSL.ep_gemm import wgrad_gemm  # pylint: disable=import-outside-toplevel
-
-    cfg = wgrad_gemm.WgradConfig(
-        _TILE, out_features, in_features, num_local_experts, 1,
-        accumulate=accumulate, scaling_mode=wgrad_gemm.MXFP8_1D_SCALING,
-    )  # fmt: skip
-    try:
-        wgrad_gemm.build_kernel(cfg)
-    except ValueError as err:
-        return str(err)
     return None
 
 
