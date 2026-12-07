@@ -343,6 +343,11 @@ def get_ep_drop_on_overflow() -> Optional[bool]:
     return bool(_BOOTSTRAP_SETTINGS["drop_on_overflow"])
 
 
+def _moe_overlap_enabled() -> bool:
+    """Whether ``NVTE_MOE_OVERLAP`` asks for the overlapped MoE GEMMs."""
+    return os.environ.get("NVTE_MOE_OVERLAP", "0") != "0"
+
+
 def _moe_overlap_available() -> bool:
     """Whether the overlapped MoE GEMMs can run: SM 10.0, 10.3 or 10.7 (tcgen05 kernels, no
     Hopper), cuDNN frontend 1.35.0 or newer, and ``NVTE_MOE_OVERLAP`` on."""
@@ -350,7 +355,7 @@ def _moe_overlap_available() -> bool:
         return False
     if not (
         get_device_compute_capability() in ((10, 0), (10, 3), (10, 7))
-        and os.environ.get("NVTE_MOE_OVERLAP", "0") != "0"
+        and _moe_overlap_enabled()
         and cudnn_frontend_supports_moe_overlap()
     ):
         return False

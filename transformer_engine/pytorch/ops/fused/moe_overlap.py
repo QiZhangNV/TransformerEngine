@@ -24,6 +24,7 @@ from ...cpu_offload import (
 from ...ep import (
     EpConfig,
     _moe_overlap_available,
+    _moe_overlap_enabled,
     _sym_dispatch_buffers,
     quantize_for_ep,
 )
@@ -853,7 +854,7 @@ def fuse_moe_overlap_ops(  # pylint: disable=unused-argument
     **unused,
 ) -> list[FusibleOperation]:
     """Fuse dispatch, grouped MLP and combine. A window that cannot be fused raises when the
-    overlap is enabled and keeps the unfused ops otherwise."""
+    overlap is enabled, also on a system that cannot run it, and keeps the unfused ops otherwise."""
     out = []
     idx = 0
     while idx < len(ops):
@@ -868,7 +869,7 @@ def fuse_moe_overlap_ops(  # pylint: disable=unused-argument
                 idx += 5
                 continue
             # Without the overlap enabled the unfused ops are the expected ones.
-            if _moe_overlap_available():
+            if _moe_overlap_enabled():
                 raise RuntimeError(f"FusedMoE is not supported: {reason}.")
         out.append(ops[idx])
         idx += 1

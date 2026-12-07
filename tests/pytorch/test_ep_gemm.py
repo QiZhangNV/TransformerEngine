@@ -430,6 +430,26 @@ def test_moe_overlap_arch_and_cudnn_frontend(monkeypatch, arch, fe_ok, expected)
     assert ep._moe_overlap_available() is expected
 
 
+@pytest.mark.parametrize("enabled,raises", [(None, False), ("0", False), ("1", True)])
+def test_fuse_moe_overlap_ops_unsupported_system(monkeypatch, enabled, raises):
+    from transformer_engine.pytorch.ops.fused import moe_overlap
+
+    monkeypatch.setattr(moe_overlap, "_WINDOW", (object,) * 5)
+    monkeypatch.setattr(
+        moe_overlap, "_unsupported_reason", lambda *args, **kwargs: "needs SM 10.0, 10.3 or 10.7"
+    )
+    if enabled is None:
+        monkeypatch.delenv("NVTE_MOE_OVERLAP", raising=False)
+    else:
+        monkeypatch.setenv("NVTE_MOE_OVERLAP", enabled)
+    ops = [object() for _ in range(5)]
+    if raises:
+        with pytest.raises(RuntimeError, match="FusedMoE is not supported"):
+            moe_overlap.fuse_moe_overlap_ops(ops)
+    else:
+        assert moe_overlap.fuse_moe_overlap_ops(ops) == ops
+
+
 def _overlap_ep_config(**overrides):
     from transformer_engine.pytorch.ep import EpConfig
 
