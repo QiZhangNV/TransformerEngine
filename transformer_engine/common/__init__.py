@@ -495,13 +495,19 @@ def _load_core_library():
     return ctypes.CDLL(_get_shared_object_file("core"), mode=ctypes.RTLD_GLOBAL | os.RTLD_LAZY)
 
 
+# Minimum nvidia-cudnn-frontend for the MoE overlap GEMM kernels.
+MOE_OVERLAP_MIN_CUDNN_FRONTEND = "1.35.0"
+
+
 @functools.lru_cache(maxsize=None)
-def cutedsl_backend_built() -> bool:
-    """Whether the core library was built with the CuTeDSL backend."""
-    core = _load_core_library()
-    return hasattr(core, "nvte_is_cutedsl_backend_built") and bool(
-        core.nvte_is_cutedsl_backend_built()
-    )
+def cudnn_frontend_supports_moe_overlap() -> bool:
+    """Whether nvidia-cudnn-frontend is at least ``MOE_OVERLAP_MIN_CUDNN_FRONTEND``."""
+    from packaging.version import Version  # pylint: disable=import-outside-toplevel
+
+    try:
+        return Version(version("nvidia-cudnn-frontend")) >= Version(MOE_OVERLAP_MIN_CUDNN_FRONTEND)
+    except PackageNotFoundError:
+        return False
 
 
 if "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE_BUILD", "0"))):

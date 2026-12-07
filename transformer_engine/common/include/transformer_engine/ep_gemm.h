@@ -29,8 +29,8 @@
  *  Requirements (all calls):
  *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; num_comm_sms > 0; zero_copy off.
  *    - dispatch_output_per_expert_alignment is 256.
- *    - TE built with NVTE_WITH_CUTEDSL=1, NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1, and
- *      the nvidia-cudnn-frontend package with the EP grouped GEMM kernels.
+ *    - NVTE_MOE_OVERLAP=1, and nvidia-cudnn-frontend 1.35.0 or newer with the EP grouped GEMM
+ *      kernels.
  *    - recv_tokens_per_expert, expert_token_offsets and total_recv_tokens are int64.
  *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
  *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.

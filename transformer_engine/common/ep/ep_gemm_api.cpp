@@ -8,7 +8,7 @@
 
 #include "../util/logging.h"
 
-#if defined(NVTE_WITH_NCCL_EP) && defined(NVTE_WITH_CUTEDSL)
+#if defined(NVTE_WITH_NCCL_EP)
 
 #include <cuda_runtime.h>
 #include <tvm/ffi/error.h>
@@ -37,8 +37,8 @@ namespace {
 constexpr size_t kWorkspaceAlign = 128;
 // What a missing CuTeDSL kernel needs.
 constexpr const char* kCutedslNeeds =
-    "needs TE built with NVTE_WITH_CUTEDSL=1, NVTE_ENABLE_CUTEDSL_BACKEND=1, NVTE_MOE_OVERLAP=1, "
-    "the nvidia-cudnn-frontend package with the EP grouped GEMM kernels, and SM 10.0, 10.3 or 10.7";
+    "needs NVTE_MOE_OVERLAP=1, nvidia-cudnn-frontend 1.35.0 or newer with the EP grouped GEMM "
+    "kernels, and SM 10.0, 10.3 or 10.7";
 using ep::check_ep_expert_token_offsets;
 using ep::check_ep_mxfp8_dims;
 using ep::ep_overlap_scaling_mode;
@@ -1144,13 +1144,11 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
 
 }  // extern "C"
 
-#else  // !(NVTE_WITH_NCCL_EP && NVTE_WITH_CUTEDSL): throwing stubs.
+#else  // !NVTE_WITH_NCCL_EP: throwing stubs.
 
 namespace {
 [[noreturn]] void ep_gemm_not_built() {
-  NVTE_ERROR(
-      "The EP grouped GEMMs need TransformerEngine built with NVTE_WITH_NCCL_EP=1 and "
-      "NVTE_WITH_CUTEDSL=1.");
+  NVTE_ERROR("The EP grouped GEMMs need TransformerEngine built with NVTE_WITH_NCCL_EP=1.");
 }
 }  // namespace
 

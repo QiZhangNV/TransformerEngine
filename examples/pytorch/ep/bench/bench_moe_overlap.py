@@ -5,7 +5,7 @@
 """Timing harness for the overlapped MoE op (FusedMoE), forward and backward, in eager and
 CUDA-graph modes. Launch with torchrun, one process per GPU:
 
-    NVTE_ENABLE_CUTEDSL_BACKEND=1 NVTE_MOE_OVERLAP=1 \\
+    NVTE_MOE_OVERLAP=1 \\
         torchrun --standalone --nproc-per-node=4 bench_moe_overlap.py --precision bf16
 
 The op fuses an MoE MLP (dispatch, GroupedLinear, ScaledSwiGLU, GroupedLinear, combine) so the

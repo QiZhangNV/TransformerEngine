@@ -105,7 +105,7 @@ run_pass() {
           | sort -u | wc -l)
         if [ "${executed}" -lt "${min_executed}" ]; then
           echo "[${label}] ERROR: rank ${rank} ran ${executed} fused overlap tests, need at least" \
-            "${min_executed}; set NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1"
+            "${min_executed}; set NVTE_MOE_OVERLAP=1"
           RET=1
         fi
       done
@@ -153,10 +153,9 @@ run_pass "fused_overflow" 0 0 1 0 1
 run_pass "fused_mxfp8" 0 0 0 1 1
 
 # Overlapped MoE ops (ep_gemm.h, te.ops FusedMoE): alignment 256, capacity and eager IO. Run only
-# when the overlap is available (NVTE_ENABLE_CUTEDSL_BACKEND=1, NVTE_MOE_OVERLAP=1 and SM 10.x).
-# TODO(phuonguyen): once TE builds CuTeDSL by default and ships the cuDNN FE grouped GEMM kernels,
-# set NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1 here so the overlap passes run in CI
-# instead of self-skipping.
+# when the overlap is available (NVTE_MOE_OVERLAP=1, cuDNN frontend 1.35.0 and SM 10.x).
+# TODO(phuonguyen): once CI ships the cuDNN FE grouped GEMM kernels, set NVTE_MOE_OVERLAP=1 here
+# so the overlap passes run in CI instead of self-skipping.
 PROBE_ERR=$(mktemp)
 OVERLAP_AVAILABLE=$(python3 -c \
   "import transformer_engine.pytorch.ep as ep; print(int(ep._moe_overlap_available()))" 2>"${PROBE_ERR}")
@@ -171,8 +170,8 @@ if [ $? -ne 0 ]; then
 fi
 rm -f "${PROBE_ERR}"
 if [ "${OVERLAP_AVAILABLE}" != "1" ]; then
-  echo "Overlapped MoE ops unavailable (needs NVTE_ENABLE_CUTEDSL_BACKEND=1, NVTE_MOE_OVERLAP=1," \
-    "SM 10.x); SKIPPING overlap passes."
+  echo "Overlapped MoE ops unavailable (needs NVTE_MOE_OVERLAP=1," \
+    "cuDNN frontend 1.35.0, SM 10.x); SKIPPING overlap passes."
 else
   run_pass "overlap" 0 0 0 1 0 1
   run_pass "overlap_eager" 0 1 0 1 0 1

@@ -159,10 +159,9 @@ General
    :Default: ``0``
    :Description: Set to ``1`` to overlap the NCCL EP dispatch and combine with the expert grouped
                  GEMMs (``ep_gemm.h``, used by the fused
-                 :class:`transformer_engine.pytorch.ops.MoeDispatch` expert MLP). Requires a
-                 Transformer Engine build with ``NVTE_WITH_CUTEDSL=1``,
-                 ``NVTE_ENABLE_CUTEDSL_BACKEND=1``, an SM 10.0, 10.3 or 10.7 GPU and a cuDNN
-                 frontend package whose CuTeDSL grouped GEMMs take int64 expert offsets. If
+                 :class:`transformer_engine.pytorch.ops.MoeDispatch` expert MLP). Requires an
+                 SM 10.0, 10.3 or 10.7 GPU (Blackwell or Rubin) and ``nvidia-cudnn-frontend``
+                 1.35.0 or newer. If
                  ``0``, the unfused ops run; if ``1``, a
                  dispatch, grouped MLP and combine sequence that cannot run fused raises an error.
                  With it set, ``ep_bootstrap`` defaults ``max_num_sms`` to 24 unless ``zero_copy`` is on.

@@ -408,12 +408,25 @@ def test_moe_overlap_toggle(monkeypatch, value, expected):
 
     monkeypatch.setattr(ep.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(ep, "get_device_compute_capability", lambda: (10, 0))
-    monkeypatch.setattr(ep, "cutedsl_backend_built", lambda: True)
-    monkeypatch.setenv("NVTE_ENABLE_CUTEDSL_BACKEND", "1")
+    monkeypatch.setattr(ep, "cudnn_frontend_supports_moe_overlap", lambda: True)
     if value is None:
         monkeypatch.delenv("NVTE_MOE_OVERLAP", raising=False)
     else:
         monkeypatch.setenv("NVTE_MOE_OVERLAP", value)
+    assert ep._moe_overlap_available() is expected
+
+
+@pytest.mark.parametrize(
+    "arch,fe_ok,expected",
+    [((9, 0), True, False), ((10, 0), False, False), ((10, 3), True, True), ((10, 7), True, True)],
+)
+def test_moe_overlap_arch_and_cudnn_frontend(monkeypatch, arch, fe_ok, expected):
+    from transformer_engine.pytorch import ep
+
+    monkeypatch.setattr(ep.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(ep, "get_device_compute_capability", lambda: arch)
+    monkeypatch.setattr(ep, "cudnn_frontend_supports_moe_overlap", lambda: fe_ok)
+    monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
     assert ep._moe_overlap_available() is expected
 
 

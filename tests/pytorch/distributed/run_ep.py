@@ -1955,8 +1955,8 @@ class TestMoeEpSequential(_EpTestCase):
 
         if not moe_overlap.FusedMoE.is_supported():
             self.skipTest(
-                "FusedMoE needs SM 10.0, 10.3 or 10.7, NVTE_ENABLE_CUTEDSL_BACKEND=1,"
-                " NVTE_MOE_OVERLAP=1 and the BF16 cuDNN grouped GEMM kernels"
+                "FusedMoE needs SM 10.0, 10.3 or 10.7, NVTE_MOE_OVERLAP=1 and"
+                " nvidia-cudnn-frontend 1.35.0 or newer"
             )
 
     @staticmethod
