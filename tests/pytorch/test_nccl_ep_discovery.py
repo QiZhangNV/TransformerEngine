@@ -137,6 +137,13 @@ def _overlap_ep_config(**overrides):
     return EpConfig(**fields)
 
 
+# The MXFP8 EP transport that an MXFP8 FusedMoE needs.
+_MXFP8_TRANSPORT = {
+    "dispatch_fwd_quant_recipe": MXFP8BlockScaling(),
+    "combine_bwd_quant_recipe": MXFP8BlockScaling(),
+}
+
+
 @pytest.mark.parametrize(
     "config_overrides,reason_overrides,expected",
     [
@@ -154,29 +161,31 @@ def _overlap_ep_config(**overrides):
             {"glu_interleave_size": None, "ffn_hidden_size": 192},
             "ffn_hidden_size to be a multiple of 128",
         ),
-        ({}, {"recipe": MXFP8BlockScaling()}, None),
-        ({}, {"recipe": MXFP8BlockScaling(), "glu_interleave_size": None}, None),
+        (_MXFP8_TRANSPORT, {"recipe": MXFP8BlockScaling()}, None),
         (
-            {
-                "dispatch_fwd_quant_recipe": MXFP8BlockScaling(),
-                "combine_bwd_quant_recipe": MXFP8BlockScaling(),
-            },
-            {"recipe": MXFP8BlockScaling()},
+            _MXFP8_TRANSPORT,
+            {"recipe": MXFP8BlockScaling(), "glu_interleave_size": None},
             None,
         ),
+        # An unset transport recipe is BF16, which the MXFP8 GEMMs cannot take.
+        ({}, {"recipe": MXFP8BlockScaling()}, "dispatch_fwd_quant_recipe"),
         (
             {"dispatch_fwd_quant_recipe": Float8CurrentScaling()},
             {"recipe": MXFP8BlockScaling()},
             "dispatch_fwd_quant_recipe",
         ),
         (
-            {"combine_bwd_quant_recipe": Float8CurrentScaling()},
+            {**_MXFP8_TRANSPORT, "combine_bwd_quant_recipe": Float8CurrentScaling()},
             {"recipe": MXFP8BlockScaling()},
             "combine_bwd_quant_recipe",
         ),
         ({}, {"recipe": DelayedScaling()}, "other than MXFP8BlockScaling"),
         ({}, {"recipe": MXFP8BlockScaling(fp8_format=Format.HYBRID)}, "E4M3"),
-        ({"hidden_dim": 768}, {"recipe": MXFP8BlockScaling()}, "multiple of 512"),
+        (
+            {**_MXFP8_TRANSPORT, "hidden_dim": 768},
+            {"recipe": MXFP8BlockScaling()},
+            "multiple of 512",
+        ),
         (
             {"dispatch_fwd_quant_recipe": MXFP8BlockScaling()},
             {},
