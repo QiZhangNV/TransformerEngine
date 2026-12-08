@@ -157,20 +157,14 @@ General
 
    :Type: ``int`` (0 or 1)
    :Default: ``0``
-   :Description: Set to ``1`` to overlap the NCCL EP dispatch and combine with the expert grouped
-                 GEMMs (``ep_gemm.h``, used by the fused
-                 :class:`transformer_engine.pytorch.ops.MoeDispatch` expert MLP). Requires an
-                 SM 10.0, 10.3 or 10.7 GPU (Blackwell or Rubin) and ``nvidia-cudnn-frontend``
-                 1.35.0 or newer. If
-                 ``0``, the unfused ops run; if ``1``, a
-                 dispatch, grouped MLP and combine sequence that cannot run fused raises an error.
-                 With it set, ``ep_bootstrap`` defaults ``max_num_sms`` to 24 unless ``zero_copy`` is on.
+   :Description: Set to ``1`` to run a dispatch, grouped MLP and combine sequence as one op that
+                 overlaps the NCCL EP communication with the expert GEMMs. Needs an SM 10.0, 10.3
+                 or 10.7 GPU and ``nvidia-cudnn-frontend`` 1.35.0 or newer. A sequence that cannot
+                 run fused then raises an error naming the reason instead of running unfused.
                  With ``NVTE_ALLOW_NONDETERMINISTIC_ALGO=0`` or
-                 ``torch.use_deterministic_algorithms(True)``, the fused backward reduces the
-                 routing-weight gradient in a fixed order. This needs a per-token scratch of one
-                 fp32 slot per output tile column in the overlap workspace, and the setting is
-                 fixed when a CUDA graph is captured. The weight gradients are not yet reproducible
-                 bit for bit.
+                 ``torch.use_deterministic_algorithms(True)``, the backward reduces the
+                 routing-weight gradient in a fixed order; the weight gradients are not yet
+                 reproducible bit for bit.
 
 .. envvar:: NVTE_GROUPED_TENSOR_HANDLE_POOL_SIZE_MB
 
