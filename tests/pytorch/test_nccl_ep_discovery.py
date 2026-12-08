@@ -105,7 +105,9 @@ def test_fuse_moe_overlap_ops_unsupported_system(monkeypatch, enabled, raises):
 
     monkeypatch.setattr(moe_overlap, "_WINDOW", (object,) * 5)
     monkeypatch.setattr(
-        moe_overlap, "_unsupported_reason", lambda *args, **kwargs: "needs SM 10.0, 10.3 or 10.7"
+        moe_overlap,
+        "_window_unsupported_reason",
+        lambda *args, **kwargs: "needs SM 10.0, 10.3 or 10.7",
     )
     if enabled is None:
         monkeypatch.delenv("NVTE_MOE_OVERLAP", raising=False)
