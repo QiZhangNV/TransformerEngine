@@ -1845,7 +1845,7 @@ class TestMoeEpSequential(_EpTestCase):
         config = self._overlap_config(transport)
         if not moe_overlap.FusedMoE.is_supported() or (
             recipe is not None
-            and not (moe_overlap.GroupedMLP_CuTeGEMMGLU.is_supported() and transport is not None)
+            and not (te_ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported() and transport is not None)
         ):
             self.skipTest("FusedMoE is not supported here")
         # SM 10.7 runs the MXFP8 weight gradients into main_grad only above 256 receive rows.
@@ -1881,7 +1881,7 @@ class TestMoeEpSequential(_EpTestCase):
             # The BF16 grouped MLP fusion reads the weight data as stored, so the reference runs
             # the GroupedLinear ops, which cast it, and not FusedMoE.
             cast_reference = mock.patch.object(
-                moe_overlap.GroupedMLP_CuTeGEMMGLUBf16, "is_supported", return_value=False
+                te_ops.fused.GroupedMLP_CuTeGEMMGLUBf16, "is_supported", return_value=False
             )
             # Each run publishes its own counts: a stale value would show.
             buffer.tokens_per_expert.fill_(-1)
