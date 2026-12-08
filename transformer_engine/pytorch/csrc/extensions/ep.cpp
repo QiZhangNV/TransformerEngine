@@ -301,13 +301,13 @@ const at::Tensor* operand(const std::optional<at::Tensor>& t) {
   return t.has_value() ? &*t : nullptr;
 }
 
-// The common layer treats every operand pointer as device memory, so each given operand must be a
-// CUDA tensor on the current device.
+// The common layer reads and writes every operand through a raw pointer, so each given operand
+// must be a dense CUDA tensor on the current device.
 void check_cuda_operands(std::initializer_list<NamedOperand> operands) {
-  const auto device = c10::cuda::current_device();
   for (const auto& [name, t] : operands) {
-    NVTE_CHECK(t == nullptr || (t->is_cuda() && t->device().index() == device), name,
-               " must be a tensor on the current CUDA device");
+    if (t != nullptr) {
+      check_dense_cuda(*t, name);
+    }
   }
 }
 
@@ -959,10 +959,6 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
              "pass tokens and weight as MXFP8 tensors with the recv and activation quantizers, or "
              "as torch tensors with none");
   const bool eager = !recv_rows.has_value();
-  NVTE_CHECK(total_recv_tokens.is_pinned() ||
-                 (total_recv_tokens.is_cuda() &&
-                  total_recv_tokens.device().index() == c10::cuda::current_device()),
-             "total_recv_tokens must be pinned host memory or on the current CUDA device");
   auto tokens_te = compact_scales_operand(tokens);
   NVTE_CHECK(tokens_te.shape().ndim == 2, "tokens must be [num_tokens, hidden]");
   auto weight_te = weight_operand(weight, tokens_per_expert.numel(), tokens_te.shape().data[1]);
@@ -974,12 +970,14 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
              "tokens must be [num_tokens, hidden] and weight [experts, 2 * ffn, hidden]");
   const int64_t num_experts = weight_shape.data[0];
   const int64_t ffn = weight_shape.data[1] / 2;
-  check_dense_cuda(tokens_per_expert, "tokens_per_expert");
-  check_dense_cuda(expert_token_offsets, "expert_token_offsets");
-  check_dense_cuda(topk_weights, "topk_weights");
-
   int64_t rows = recv_rows.value_or(0);
-  if (eager) {
+  if (!eager) {
+    // Capacity mode: the dispatch copies the recv total into it, from the host or the device.
+    NVTE_CHECK(total_recv_tokens.is_pinned() ||
+                   (total_recv_tokens.is_cuda() &&
+                    total_recv_tokens.device().index() == c10::cuda::current_device()),
+               "total_recv_tokens must be pinned host memory or on the current CUDA device");
+  } else {
     NVTE_CHECK(total_recv_tokens.is_pinned() && total_recv_tokens.scalar_type() == at::kLong,
                "eager total_recv_tokens must be an int64 pinned host tensor");
     NVTE_CHECK(row_bucket > 0, "row_bucket must be positive");
@@ -1049,7 +1047,6 @@ void ep_combine_gemm_fwd(at::Tensor handle_mem, py::object gemm_in, at::Tensor e
   const bool mxfp8 = is_mxfp8_object(gemm_in);
   NVTE_CHECK(is_mxfp8_object(weight) == mxfp8,
              "pass gemm_in and weight as MXFP8 tensors, or both as torch tensors");
-  NVTE_CHECK(expert_out.is_contiguous() && result.is_contiguous(), "operands must be contiguous");
   auto gemm_in_te = operand_tensor(gemm_in);
   NVTE_CHECK(gemm_in_te.shape().ndim == 2, "gemm_in must be [rows, ffn]");
   auto weight_te =
@@ -1063,11 +1060,9 @@ void ep_combine_gemm_fwd(at::Tensor handle_mem, py::object gemm_in, at::Tensor e
                  result.dim() == 2 && result.size(1) == static_cast<int64_t>(weight_shape.data[1]),
              "gemm_in must be [rows, ffn], weight [experts, hidden, ffn], expert_out [rows, "
              "hidden] and result [num_tokens, hidden]");
-  check_dense_cuda(expert_token_offsets, "expert_token_offsets");
   auto handle_mem_te = makeTransformerEngineTensor(handle_mem);
   TensorWrapper recv_topk_weights_te;
   if (recv_topk_weights.has_value()) {
-    check_dense_cuda(*recv_topk_weights, "recv_topk_weights");
     recv_topk_weights_te = makeTransformerEngineTensor(*recv_topk_weights);
   }
   auto expert_token_offsets_te = makeTransformerEngineTensor(expert_token_offsets);
@@ -1114,9 +1109,6 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
   check_cuda_object("act_out", act_out);
   check_cuda_object("wgrad_input", wgrad_input);
   auto stream = at::cuda::getCurrentCUDAStream().stream();
-  NVTE_CHECK(gemm_out.is_contiguous(), "gemm_out must be contiguous");
-  check_dense_cuda(expert_token_offsets, "expert_token_offsets");
-  check_dense_cuda(grad_recv_topk_weights, "grad_recv_topk_weights");
   const bool mxfp8 = is_mxfp8_object(grad_result);
   NVTE_CHECK(is_mxfp8_object(weight) == mxfp8 && is_mxfp8_object(grad_expert_out) == mxfp8 &&
                  is_mxfp8_object(grad_gemm_out) == mxfp8 && (mxfp8 || !act_out.has_value()) &&
@@ -1182,11 +1174,6 @@ void ep_dispatch_gemm_bwd(at::Tensor handle_mem, py::object grad_gemm_out,
   check_cuda_object("weight", weight);
   check_cuda_object("wgrad_input", wgrad_input);
   auto stream = at::cuda::getCurrentCUDAStream().stream();
-  NVTE_CHECK(grad_recv_tokens.is_contiguous(), "grad_recv_tokens must be contiguous");
-  check_dense_cuda(expert_token_offsets, "expert_token_offsets");
-  check_dense_cuda(grad_recv_topk_weights, "grad_recv_topk_weights");
-  check_dense_cuda(grad_tokens, "grad_tokens");
-  check_dense_cuda(grad_topk_weights, "grad_topk_weights");
   const bool mxfp8 = is_mxfp8_object(grad_gemm_out);
   NVTE_CHECK(is_mxfp8_object(weight) == mxfp8 &&
                  (!wgrad_input.has_value() || is_mxfp8_object(*wgrad_input) == mxfp8),
