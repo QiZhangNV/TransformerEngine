@@ -1961,12 +1961,17 @@ class TestMoeEpSequential(_EpTestCase):
 
     @staticmethod
     def _moe_fusion(fused):
-        """Context in which the fuser may select FusedMoE, or keeps the MoE ops unfused."""
+        """Context in which the fuser may select FusedMoE, or runs with the overlap off so that
+        the MoE ops stay unfused instead of raising."""
         from transformer_engine.pytorch.ops.fused import moe_overlap
 
         if fused:
             return nullcontext()
-        return mock.patch.object(moe_overlap, "_moe_overlap_available", return_value=False)
+        return mock.patch.multiple(
+            moe_overlap,
+            _moe_overlap_available=mock.Mock(return_value=False),
+            _moe_overlap_enabled=mock.Mock(return_value=False),
+        )
 
     def _assert_fusion(self, model, fused):
         """Check that ``model`` ran FusedMoE exactly when ``fused``. When it did, tell the
@@ -2136,7 +2141,7 @@ class TestMoeEpSequential(_EpTestCase):
         buffer = self._make_buffer_from_config(config)
         model = te_ops.Sequential(*self._moe_ops(config, buffer))
         buffer.tokens_per_expert = buffer.tokens_per_expert.to(torch.int32)
-        with self.assertRaisesRegex(TypeError, "int64"):
+        with self.assertRaisesRegex(RuntimeError, "int64"):
             self._moe_call(model, *self._moe_calls(1)[0])
 
     @_mxfp8_align_test
