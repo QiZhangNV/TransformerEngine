@@ -61,7 +61,7 @@ _TILE = 256
 # of this to bound how many are compiled.
 _EAGER_ROW_BUCKET = 1024
 _SF_VEC = MXFP8_BLOCK_SCALING_SIZE
-# Width of the alternating FC1 gate and up blocks the GEMMs take.
+# Width of the alternating FC1 gate and up blocks, the other GLU layout the GEMMs take.
 _GLU_BLOCK = 32
 
 
@@ -74,8 +74,8 @@ class FusedMoE(FusedOperation):
     Requirements:
       - Packed weights (``single_grouped_weight=True``) without bias: BF16 parameters, or MXFP8
         primary weights (``quantized_model_init``) under ``MXFP8BlockScaling``.
-      - ``ScaledSwiGLU`` with ``glu_interleave_size=32``: the FC1 gate and up rows are in
-        alternating blocks of 32, the layout the GEMMs take.
+      - ``ScaledSwiGLU`` with ``glu_interleave_size`` of 32 (the FC1 gate and up rows in
+        alternating blocks of 32) or of ``None`` (the gate rows then the up rows).
       - Contiguous forward inputs.
       - EP within one NVLink domain.
       - ``EpConfig`` ``alignment`` of 256, with the receive capacity a multiple of 256.
@@ -123,6 +123,8 @@ class FusedMoE(FusedOperation):
         # reads and the buffers it writes. One operands object per precision holds those
         # differences, so the forward and the backward read the same for both.
         self._operands = _MXFP8Operands() if self._mxfp8 else _Bf16Operands()
+        # The FC1 gate and up rows are whole halves instead of alternating 32-row blocks.
+        self._glu_gate_then_up = activation.glu_interleave_size is None
         self._weight_quantizers = {1: {}, 3: {}}
         # The dispatch and combine share one EpBuffer; it is read from basic_ops[0] at each forward.
 
@@ -183,6 +185,7 @@ class FusedMoE(FusedOperation):
             tokens_per_expert, expert_token_offsets, buffer.top_k, buffer.alignment,
             buffer.total_recv_tokens, buffer.recv_capacity_per_rank, _EAGER_ROW_BUCKET,
             *operands.recv_quantizers(), symm_input=symm_input,
+            glu_gate_then_up=self._glu_gate_then_up,
         )  # fmt: skip
         rows = gemm_out.shape[0]
         expert_out = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
@@ -300,7 +303,8 @@ class FusedMoE(FusedOperation):
             expert_token_offsets, saved.fc2_weight, grad_expert_out, grad_gemm_out,
             grad_recv_topk_weights, buffer.top_k, buffer.alignment, buffer.topk_idx_dtype,
             act_out=act_columnwise, symm_input=symm_input,
-            deterministic=_deterministic_algorithms_required(), **fc2_wgrad,
+            deterministic=_deterministic_algorithms_required(),
+            glu_gate_then_up=self._glu_gate_then_up, **fc2_wgrad,
         )  # fmt: skip
 
         # A later op that also reads the dispatch's routing weights delivers their gradient here;
@@ -745,7 +749,8 @@ def _moe_overlap_unsupported_reason(
     activation : str, default = "swiglu"
         Activation between the GroupedLinear ops.
     glu_interleave_size : int, optional
-        ``glu_interleave_size`` of the ``ScaledSwiGLU``; must be 32.
+        ``glu_interleave_size`` of the ``ScaledSwiGLU``: 32 or ``None``. ``None`` stores the FC1
+        gate rows then the up rows.
     bias : bool, default = ``False``
         Whether the GroupedLinear ops have biases.
     single_grouped_weight : bool, default = ``False``
@@ -797,8 +802,8 @@ def _moe_overlap_unsupported_reason(
         return "ffn_hidden_size must be a multiple of 64"
     if activation != "swiglu":
         return "needs the SwiGLU activation"
-    if glu_interleave_size != _GLU_BLOCK:
-        return f"needs glu_interleave_size {_GLU_BLOCK}"
+    if glu_interleave_size not in (_GLU_BLOCK, None):
+        return f"needs glu_interleave_size {_GLU_BLOCK} or None"
     if not single_grouped_weight:
         return "needs single_grouped_weight=True"
     if bias:
@@ -847,8 +852,7 @@ def _window_unsupported_reason(
     if any(is_distributed_weight(fc.weight) for fc in (fc1, fc2)):
         return "distributed (sharded) weights are not supported"
     try:
-        # The GLU layout is checked above.
-        validate_grouped_mlp_dims(fc1, ScaledSwiGLU(glu_interleave_size=_GLU_BLOCK), fc2)
+        validate_grouped_mlp_dims(fc1, activation, fc2, allow_gate_then_up=True)
     except (TypeError, ValueError) as err:
         return str(err)
     if fc1.in_features != config.hidden_dim or fc2.out_features != config.hidden_dim:

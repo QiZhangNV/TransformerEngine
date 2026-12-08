@@ -60,9 +60,9 @@ extern "C" {
 /*! \brief Dispatch overlapped with the first grouped GEMM and SwiGLU.
  *
  *  Per expert slab e: gemm_out = recv_tokens @ weight[e]^T and
- *  act_out = silu(gate) * up * recv_topk_weights, gate and up being alternating 32-column blocks of
- *  gemm_out. MXFP8 tokens: tokens, recv_tokens, weight and act_out are MXFP8 and act_out is
- *  silu(gate) * up, the routing weights left to nvte_ep_combine_gemm_fwd.
+ *  act_out = silu(gate) * up * recv_topk_weights, gate and up being the halves of gemm_out that
+ *  layer_cfg->glu_gate_then_up selects. MXFP8 tokens: tokens, recv_tokens, weight and act_out are
+ *  MXFP8 and act_out is silu(gate) * up, the routing weights left to nvte_ep_combine_gemm_fwd.
  *
  *  Requirements: see the file overview.
  *
@@ -155,7 +155,7 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *         SwiGLU backward in its epilogue, overlapped with the backward dispatch.
  *
  *  The backward dispatch scatters grad_result to the expert rows as grad_expert_out (dy). SwiGLU
- *  backward over gemm_out = [gate | up] (gate and up in alternating 32-column blocks) gives
+ *  backward over gemm_out = [gate | up], paired as layer_cfg->glu_gate_then_up selects, gives
  *  grad_gemm_out, scaled by recv_topk_weights (MXFP8) or carrying it from the activation (BF16).
  *  Over expert e's rows, with W2 its forward weight and wgrad_input the route-weighted activation:
  *

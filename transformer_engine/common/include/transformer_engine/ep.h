@@ -131,6 +131,10 @@ typedef struct {
    *  reduce kernel. Nonzero lets the GEMM add into it atomically, in tile scheduling order. The
    *  deterministic mode errors on a GEMM kernel that has no such mode; it never falls back. */
   int allow_nondeterministic;
+  /*! GLU channel order of the first GEMM's output, read by nvte_ep_dispatch_gemm_fwd and
+   *  nvte_ep_combine_gemm_bwd. 0 (default) pairs gate and up in alternating 32-column blocks.
+   *  Nonzero puts the whole gate half first, then the up half. */
+  int glu_gate_then_up;
 } NVTEEpLayerConfig;
 
 /* Zero-init a config with struct_size set to the current layout:

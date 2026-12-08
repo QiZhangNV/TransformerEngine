@@ -84,6 +84,8 @@ struct EpGemmContext {
   size_t alignment() const { return layer_cfg.dispatch_output_per_expert_alignment; }
   // Rows the dispatch writes per readiness flag and the GEMM waits on.
   size_t signal_unit_tokens() const { return alignment(); }
+  // Whether the GLU gate and up are whole halves of the first GEMM's output.
+  bool glu_gate_then_up() const { return layer_cfg.glu_gate_then_up != 0; }
 };
 
 // comm_sms: the group's SM count of the NCCL EP call that the entry point overlaps; the GEMM runs
@@ -175,10 +177,12 @@ ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows
 ep::EpDispatchGemmConfig dispatch_fwd_config(const EpGemmContext& ctx, size_t rows, size_t hidden,
                                              size_t n, size_t num_experts,
                                              NVTEScalingMode scaling_mode) {
-  return ep::EpDispatchGemmConfig{
+  ep::EpDispatchGemmConfig config{
       rows,         hidden,           n,
       num_experts,  ctx.num_clusters, false,
       scaling_mode, ctx.alignment(),  dispatch_writes_layout(ctx, num_experts)};
+  config.glu_gate_then_up = ctx.glu_gate_then_up();
+  return config;
 }
 
 // The backward combine_gemm GEMM: the data gradient of [rows, hidden] inputs and ffn output
@@ -189,6 +193,7 @@ ep::EpDispatchGemmConfig combine_bwd_config(const EpGemmContext& ctx, size_t row
   ep::EpDispatchGemmConfig config{
       rows, hidden, ffn, num_experts, ctx.num_clusters, true, scaling_mode, ctx.alignment()};
   config.deterministic = ctx.layer_cfg.allow_nondeterministic == 0;
+  config.glu_gate_then_up = ctx.glu_gate_then_up();
   return config;
 }
 

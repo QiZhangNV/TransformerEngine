@@ -408,7 +408,8 @@ namespace {
 
 NVTEEpLayerConfig make_layer_cfg(int64_t top_k, int64_t dispatch_output_per_expert_alignment,
                                  DType topk_idx_dtype = DType::kInt32,
-                                 bool allow_nondeterministic = false) {
+                                 bool allow_nondeterministic = false,
+                                 bool glu_gate_then_up = false) {
   return NVTEEpLayerConfig{
       .struct_size = sizeof(NVTEEpLayerConfig),
       .top_k = static_cast<int>(top_k),
@@ -416,6 +417,7 @@ NVTEEpLayerConfig make_layer_cfg(int64_t top_k, int64_t dispatch_output_per_expe
           static_cast<size_t>(dispatch_output_per_expert_alignment),
       .topk_idx_dtype = static_cast<NVTEDType>(topk_idx_dtype),
       .allow_nondeterministic = allow_nondeterministic ? 1 : 0,
+      .glu_gate_then_up = glu_gate_then_up ? 1 : 0,
   };
 }
 
@@ -944,7 +946,7 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
                                int64_t top_k, int64_t dispatch_output_per_expert_alignment,
                                at::Tensor total_recv_tokens, std::optional<int64_t> recv_rows,
                                int64_t row_bucket, py::object recv_quantizer,
-                               py::object act_quantizer, bool symm_input) {
+                               py::object act_quantizer, bool symm_input, bool glu_gate_then_up) {
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"topk_idx", operand(topk_idx)},
                        {"topk_weights", operand(topk_weights)},
@@ -1013,7 +1015,8 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
   auto total_recv_tokens_te = makeTransformerEngineTensor(total_recv_tokens);
   const NVTECommWindow tokens_win = symm_input ? make_input_window(tokens) : kNoWindow;
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
-                                  get_contiguous_topk_idx_te_dtype(topk_idx));
+                                  get_contiguous_topk_idx_te_dtype(topk_idx),
+                                  /*allow_nondeterministic=*/false, glu_gate_then_up);
   // Forward: no weight gradient.
   auto workspace_t =
       overlap_workspace(hidden, ffn, num_experts, rows, false, mxfp8, layer_cfg, tokens_per_expert);
@@ -1095,7 +1098,7 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
                          at::ScalarType topk_idx_dtype, std::optional<py::object> act_out,
                          std::optional<py::object> wgrad_input,
                          std::optional<at::Tensor> weight_grad, bool accumulate_weight_grad,
-                         bool symm_input, bool deterministic) {
+                         bool symm_input, bool deterministic, bool glu_gate_then_up) {
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"gemm_out", operand(gemm_out)},
                        {"recv_topk_weights", operand(recv_topk_weights)},
@@ -1135,7 +1138,7 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
   const NVTECommWindow grad_result_win = symm_input ? make_input_window(grad_result) : kNoWindow;
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_topk_idx_te_dtype(topk_idx_dtype),
-                                  /*allow_nondeterministic=*/!deterministic);
+                                  /*allow_nondeterministic=*/!deterministic, glu_gate_then_up);
   // FC2 weight is [experts, hidden, ffn]; size the wgrad region when a weight gradient is written.
   const NVTEShape weight_shape = weight_te.shape();
   auto workspace_t =
@@ -1251,7 +1254,8 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("top_k"), py::arg("dispatch_output_per_expert_alignment"),
         py::arg("total_recv_tokens"), py::arg("recv_rows") = std::nullopt,
         py::arg("row_bucket") = 1, py::arg("recv_quantizer") = py::none(),
-        py::arg("act_quantizer") = py::none(), py::arg("symm_input") = false);
+        py::arg("act_quantizer") = py::none(), py::arg("symm_input") = false,
+        py::arg("glu_gate_then_up") = false);
   m.def("ep_combine_gemm_fwd", &ep_combine_gemm_fwd, "EP second GEMM overlapped with the combine",
         py::arg("handle_mem"), py::arg("gemm_in"), py::arg("expert_token_offsets"),
         py::arg("weight"), py::arg("expert_out"), py::arg("result"), py::arg("top_k"),
@@ -1266,7 +1270,7 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("topk_idx_dtype"), py::arg("act_out") = std::nullopt,
         py::arg("wgrad_input") = std::nullopt, py::arg("weight_grad") = std::nullopt,
         py::arg("accumulate_weight_grad") = false, py::arg("symm_input") = false,
-        py::arg("deterministic") = true);
+        py::arg("deterministic") = true, py::arg("glu_gate_then_up") = false);
   m.def("ep_dispatch_gemm_bwd", &ep_dispatch_gemm_bwd,
         "Backward of the first GEMM and the dispatch", py::arg("handle_mem"),
         py::arg("grad_gemm_out"), py::arg("grad_recv_topk_weights"),

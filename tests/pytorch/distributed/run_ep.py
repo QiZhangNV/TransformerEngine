@@ -1744,8 +1744,9 @@ class TestMoeEpSequential(_EpTestCase):
             )
 
     def _moe_ops(
-        self, config, buffer, accumulate_into_main_grad=False, *, ffn=HIDDEN_DIM, **linear_kwargs
-    ):
+        self, config, buffer, accumulate_into_main_grad=False, *, ffn=HIDDEN_DIM,
+        glu_interleave_size=32, **linear_kwargs
+    ):  # fmt: skip
         """MoeDispatch, GroupedLinear, ScaledSwiGLU, GroupedLinear and MoeCombine over ``buffer``,
         with the routing channels connected and fixed weights (BF16 unless ``linear_kwargs``
         change the GroupedLinear settings)."""
@@ -1766,7 +1767,7 @@ class TestMoeEpSequential(_EpTestCase):
         fc2 = te_ops.GroupedLinear(
             NUM_LOCAL_EXPERTS, ffn, HIDDEN_DIM, device=device, **linear_kwargs
         )
-        act = te_ops.ScaledSwiGLU(glu_interleave_size=32)
+        act = te_ops.ScaledSwiGLU(glu_interleave_size=glu_interleave_size)
         combine = te_ops.MoeCombine(config, buffer)
         with torch.no_grad():
             for fc in (fc1, fc2):
@@ -1812,19 +1813,23 @@ class TestMoeEpSequential(_EpTestCase):
     def test_moe_overlap_op_variants(self):
         """The fused op matches the unfused ops without input and routing-weight gradients, with
         accumulate_into_main_grad (FP32 or BF16, accumulated or overwritten), with an FFN size other
-        than the hidden size, with frozen weights, and with FP32 or MXFP8 weight parameters."""
+        than the hidden size, with frozen weights, with FP32 or MXFP8 weight parameters, and with
+        canonical gate/up storage."""
         # (recipe, _check_moe_overlap_op settings)
         cases = [
             (None, {"input_grad": False}),
             (None, {"ffn": HIDDEN_DIM // 2}),  # a transposed weight layout cannot pass
             (None, {"params_to_bf16": True, "main_grad": torch.float32}),
             (None, {"frozen": (1,), "main_grad": torch.bfloat16, "overwrite": True}),
+            # Canonical gate/up storage instead of 32-wide interleaving.
+            (None, {"glu_interleave_size": None}),
         ]
         if len(_overlap_recipes()) > 1:
             recipe = MXFP8BlockScaling()
             cases += [
                 (recipe, {"quantized_weights": True, "main_grad": torch.float32}),
                 (recipe, {"frozen": (3,)}),
+                (recipe, {"glu_interleave_size": None}),
             ]
         for recipe, settings in cases:
             with self.subTest(recipe=recipe, **settings):
@@ -1832,7 +1837,7 @@ class TestMoeEpSequential(_EpTestCase):
 
     def _check_moe_overlap_op(
         self, recipe, transport=None, quantized_weights=False, main_grad=None, overwrite=False,
-        input_grad=True, params_to_bf16=False, ffn=HIDDEN_DIM, frozen=(),
+        input_grad=True, params_to_bf16=False, ffn=HIDDEN_DIM, frozen=(), glu_interleave_size=32,
     ):  # fmt: skip
         from transformer_engine.pytorch.ops.fused import moe_overlap
 
@@ -1859,6 +1864,7 @@ class TestMoeEpSequential(_EpTestCase):
                 buffer,
                 accumulate_into_main_grad=main_grad is not None,
                 ffn=ffn,
+                glu_interleave_size=glu_interleave_size,
                 dtype=torch.float32 if params_to_bf16 else torch.bfloat16,
             )
         if recipe is not None:

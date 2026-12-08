@@ -194,6 +194,9 @@ struct EpDispatchGemmConfig {
   bool h = true;
   // Backward: the routing-weight gradient in per-tile slots, summed in a fixed order afterwards.
   bool deterministic = false;
+  // The GLU gate and up halves are whole halves of the first GEMM's output instead of alternating
+  // 32-column blocks.
+  bool glu_gate_then_up = false;
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -203,7 +206,7 @@ struct EpDispatchGemmConfig {
                            static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
                            backward, static_cast<int64_t>(scaling_mode),
                            static_cast<int64_t>(token_alignment), device_layout, d_col, h,
-                           deterministic);
+                           deterministic, glu_gate_then_up);
   }
 
   std::string to_key() const { return config_key("ep_dispatch_gemm", args()); }

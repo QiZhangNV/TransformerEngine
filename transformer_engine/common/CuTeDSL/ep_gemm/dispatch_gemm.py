@@ -82,6 +82,7 @@ class DispatchGemmConfig:
     d_col: bool = True  # MXFP8 backward: writes the columnwise d and its scales
     h: bool = True  # MXFP8 backward: writes the columnwise h and its scales
     deterministic: bool = False  # backward: dprob in per-N-tile slots instead of atomics
+    glu_gate_then_up: bool = False  # gate and up are whole halves of c, not 32-column blocks
     activation: str = "swiglu"
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
@@ -97,6 +98,11 @@ class DispatchGemmConfig:
     def mxfp8(self) -> bool:
         """Whether the operands are MXFP8 rather than BF16."""
         return self.scaling_mode == MXFP8_1D_SCALING
+
+    @property
+    def glu_layout(self) -> str:
+        """GLU channel order of the first GEMM's output, as the kernels name it."""
+        return "gate_then_up" if self.glu_gate_then_up else "interleaved_32"
 
     @property
     def slot_rows(self) -> int:
@@ -138,6 +144,7 @@ def build_kernel(cfg: DispatchGemmConfig):
             "streaming_signal_capacity": cfg.signal_capacity,
             "compact_sfa_sf_warp": True,
             "use_pdl": True,
+            "glu_layout": cfg.glu_layout,
         }
         if cfg.backward:
             return _backward_kernel_class(True)(
@@ -185,6 +192,7 @@ def build_kernel(cfg: DispatchGemmConfig):
         "use_dynamic_sched": True,
         "streaming_signal_capacity": cfg.signal_capacity,
         "use_pdl": True,
+        "glu_layout": cfg.glu_layout,
     }
     if cfg.backward:
         moe_utils = import_gemm_modules()[0]
@@ -389,33 +397,35 @@ _COMPILERS = {
 
 
 def _config(rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment,
-            device_layout, d_col, h, deterministic):  # fmt: skip
+            device_layout, d_col, h, deterministic, glu_gate_then_up):  # fmt: skip
     """Build a DispatchGemmConfig from the entry-point arguments."""
     return DispatchGemmConfig(
         rows, k, n, num_experts, num_clusters, bool(backward), int(scaling_mode), token_alignment,
-        bool(device_layout), bool(d_col), bool(h), bool(deterministic),
+        bool(device_layout), bool(d_col), bool(h), bool(deterministic), bool(glu_gate_then_up),
     )  # fmt: skip
 
 
 def get_ep_dispatch_gemm_workspace_layout(
     rows, k, n, num_experts, num_clusters, backward, scaling_mode=DELAYED_TENSOR_SCALING,
     token_alignment=ROWS_PER_TILE, device_layout=False, d_col=True, h=True, deterministic=False,
+    glu_gate_then_up=False,
 ):  # fmt: skip
     """[total bytes, counter, signal, state] byte offsets of the workspace of this configuration."""
     return list(workspace_layout(_config(
         rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment, device_layout,
-        d_col, h, deterministic,
+        d_col, h, deterministic, glu_gate_then_up,
     )))  # fmt: skip
 
 
 def get_ep_dispatch_gemm_function(
     fn_name, rows, k, n, num_experts, num_clusters, backward, scaling_mode=DELAYED_TENSOR_SCALING,
     token_alignment=ROWS_PER_TILE, device_layout=False, d_col=True, h=True, deterministic=False,
+    glu_gate_then_up=False,
 ) -> bool:  # fmt: skip
     """Compile and register the GEMM of this configuration as ``fn_name``; return whether it is."""
     cfg = _config(
         rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment, device_layout,
-        d_col, h, deterministic,
+        d_col, h, deterministic, glu_gate_then_up,
     )  # fmt: skip
     compile_fn = _COMPILERS[cfg.backward, cfg.mxfp8]
     return register_function(fn_name, lambda: compile_fn(cfg), "EP dispatch grouped GEMM")

@@ -148,8 +148,9 @@ def _overlap_ep_config(**overrides):
         ({}, {"single_grouped_weight": False}, "single_grouped_weight=True"),
         ({}, {"activation": "ScaledGeGLU"}, "SwiGLU"),
         ({}, {"glu_interleave_size": 16}, "glu_interleave_size 32"),
-        ({}, {"glu_interleave_size": None}, "glu_interleave_size 32"),
+        ({}, {"glu_interleave_size": None}, None),
         ({}, {"recipe": MXFP8BlockScaling()}, None),
+        ({}, {"recipe": MXFP8BlockScaling(), "glu_interleave_size": None}, None),
         (
             {
                 "dispatch_fwd_quant_recipe": MXFP8BlockScaling(),
