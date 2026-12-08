@@ -20,7 +20,7 @@ namespace ep {
 
 // The operand scaling of a MoE overlap op: BF16 (the delayed default) or MXFP8; any other mode is
 // unsupported for now.
-inline NVTEScalingMode ep_overlap_scaling_mode(NVTETensor t) {
+inline NVTEScalingMode overlap_scaling_mode(NVTETensor t) {
   const NVTEScalingMode mode = nvte_tensor_scaling_mode(t);
   NVTE_CHECK(mode == NVTE_DELAYED_TENSOR_SCALING || mode == NVTE_MXFP8_1D_SCALING,
              "the MoE overlap ops support BF16 or MXFP8 operands only, got scaling mode ",
@@ -29,7 +29,7 @@ inline NVTEScalingMode ep_overlap_scaling_mode(NVTETensor t) {
 }
 
 // Shapes the MXFP8 GEMMs take: compact scale rows of whole 16-byte TMA boxes and SwiGLU tiles.
-inline void check_ep_mxfp8_dims(size_t hidden, size_t ffn) {
+inline void check_mxfp8_dims(size_t hidden, size_t ffn) {
   NVTE_CHECK(hidden % kMxfp8HiddenMultiple == 0 && ffn % kMxfp8FfnMultiple == 0,
              "MXFP8 needs hidden_dim (", hidden, ") a multiple of ", kMxfp8HiddenMultiple,
              " and ffn_dim (", ffn, ") a multiple of ", kMxfp8FfnMultiple);
@@ -38,8 +38,8 @@ inline void check_ep_mxfp8_dims(size_t hidden, size_t ffn) {
 // The expert layout the GEMMs read: [num_experts + 1] int64, expert 0's start (0), then the row
 // ends from expert_token_offsets[1:], which must start 16-byte aligned. counts, when given, must
 // be int64 too.
-inline void check_ep_expert_token_offsets(const NVTETensor expert_token_offsets, size_t num_experts,
-                                          const NVTETensor counts = nullptr) {
+inline void check_expert_token_offsets(const NVTETensor expert_token_offsets, size_t num_experts,
+                                       const NVTETensor counts = nullptr) {
   NVTE_CHECK(expert_token_offsets != nullptr, "expert_token_offsets must not be null");
   NVTE_CHECK(nvte_tensor_numel(expert_token_offsets) == num_experts + 1 &&
                  nvte_tensor_type(expert_token_offsets) == kNVTEInt64,

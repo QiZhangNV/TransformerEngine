@@ -16,32 +16,44 @@ namespace {
 
 constexpr int kThreads = 1024;
 
-__global__ void reset_workspace_kernel(WorkspaceReset reset) {
-  const int tid = threadIdx.x;
-  const int index = blockIdx.x * kThreads + tid;
+// Each thread of the grid writes its share of every fill.
+__device__ void apply_fills(const WorkspaceInit& init) {
+  const int index = blockIdx.x * kThreads + threadIdx.x;
   const int stride = gridDim.x * kThreads;
 #pragma unroll
-  for (int f = 0; f < WorkspaceReset::kMaxFills; ++f) {
-    if (f < reset.num_fills) {
-      for (int i = index; i < reset.fills[f].count; i += stride) {
-        reset.fills[f].words[i] = reset.fills[f].iota ? i : reset.fills[f].value;
+  for (int f = 0; f < WorkspaceInit::kMaxFills; ++f) {
+    if (f < init.num_fills) {
+      const WorkspaceInit::Fill& fill = init.fills[f];
+      for (int i = index; i < fill.num_words; i += stride) {
+        fill.words[i] = fill.iota ? i : fill.value;
       }
     }
   }
-  if (blockIdx.x != 0 || reset.layout == nullptr) {
-    return;
+}
+
+// Block 0 only: the total of the expert layout, then the requant offsets scaled from it.
+__device__ void finish_expert_layout(const WorkspaceInit& init) {
+  const int tid = threadIdx.x;
+  const int64_t num_experts = init.num_experts;
+  // TODO(phuonguyen): drop padded_counts + requant_offsets once NCCL EP outputs the final
+  // post-drop num total recv tokens, and read the row ends straight from NCCL EP.
+  if (init.padded_counts != nullptr && tid == 0) {
+    init.expert_offsets[num_experts] =
+        init.expert_offsets[num_experts - 1] + init.padded_counts[num_experts - 1];
   }
-  const int64_t num_experts = reset.num_experts;
-  // TODO(phuonguyen): drop offsets + counts once NCCL EP outputs the final post-drop num total
-  // recv tokens, and read the row ends straight from NCCL EP.
-  if (reset.counts != nullptr && tid == 0) {
-    reset.layout[num_experts] = reset.layout[num_experts - 1] + reset.counts[num_experts - 1];
-  }
-  if (reset.offsets != nullptr) {
+  if (init.requant_offsets != nullptr) {
     __syncthreads();
     for (int64_t e = tid; e <= num_experts; e += kThreads) {
-      reset.offsets[e] = reset.layout[e] * reset.offsets_cols;
+      init.requant_offsets[e] = init.expert_offsets[e] * init.requant_cols;
     }
+  }
+}
+
+// A fill never covers a word the expert layout writes, so the two need no ordering.
+__global__ void init_workspace_kernel(WorkspaceInit init) {
+  apply_fills(init);
+  if (blockIdx.x == 0 && init.expert_offsets != nullptr) {
+    finish_expert_layout(init);
   }
 }
 
@@ -60,30 +72,35 @@ __global__ void reduce_dprob_slots_kernel(const float* slots, float* dprob, int 
 
 }  // namespace
 
-void WorkspaceReset::fill(void* words, int count, int32_t value) {
-  if (count == 0) {
+void WorkspaceInit::fill_words(void* words, int num_words, int32_t value) {
+  if (num_words == 0) {
     return;
   }
   NVTE_CHECK(num_fills < kMaxFills, "too many workspace fills");
-  fills[num_fills++] = {static_cast<int32_t*>(words), count, value, false};
+  fills[num_fills++] = {static_cast<int32_t*>(words), num_words, value, false};
 }
 
-void WorkspaceReset::fill_iota(void* words, int count) {
-  if (count == 0) {
+void WorkspaceInit::fill_bytes(void* words, size_t num_bytes, int32_t value) {
+  NVTE_CHECK(num_bytes % sizeof(int32_t) == 0, "a fill must cover whole 32-bit words");
+  fill_words(words, static_cast<int>(num_bytes / sizeof(int32_t)), value);
+}
+
+void WorkspaceInit::fill_iota(void* words, int num_words) {
+  if (num_words == 0) {
     return;
   }
   NVTE_CHECK(num_fills < kMaxFills, "too many workspace fills");
-  fills[num_fills++] = {static_cast<int32_t*>(words), count, 0, true};
+  fills[num_fills++] = {static_cast<int32_t*>(words), num_words, 0, true};
 }
 
-void reset_workspace(const WorkspaceReset& reset, cudaStream_t stream) {
+void init_workspace(const WorkspaceInit& init, cudaStream_t stream) {
   // One block per kThreads words of the largest fill.
   int most_words = 1;
-  for (int f = 0; f < reset.num_fills; ++f) {
-    most_words = std::max(most_words, reset.fills[f].count);
+  for (int f = 0; f < init.num_fills; ++f) {
+    most_words = std::max(most_words, init.fills[f].num_words);
   }
   const int blocks = (most_words + kThreads - 1) / kThreads;
-  reset_workspace_kernel<<<blocks, kThreads, 0, stream>>>(reset);
+  init_workspace_kernel<<<blocks, kThreads, 0, stream>>>(init);
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
