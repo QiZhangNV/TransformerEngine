@@ -21,8 +21,8 @@
  *    - Dispatch side: the dispatch leads, signaling each row tile; the GEMM consumes tiles beside
  *      it (head), then runs its remaining tiles on all SMs once the dispatch frees its own (tail).
  *    - Combine side: the GEMM leads. The forward combine follows the GEMM's hidden-column chunks
- *      and takes the SMs it frees; the backward combine is unsignaled and overlaps only the weight
- *      gradient.
+ *      and takes the SMs it frees; the backward combine overlaps the weight gradient, or follows
+ *      the GEMM's chunks as the forward one does when there is none.
  *    - Each backward call overlaps the reverse of its forward's transfer (EP call column): the
  *      FC2 backward with a dispatch backward, the FC1 backward with a combine backward.
  *
@@ -218,7 +218,7 @@ void nvte_ep_combine_gemm_bwd(
     NVTE_Activation_Type activation, const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
 /*! \brief Backward of nvte_ep_dispatch_gemm_fwd: the first GEMM's data and weight gradients, the
- *         backward combine overlapping the weight gradient.
+ *         backward combine overlapping the weight gradient, or the data gradient without one.
  *
  *  Over expert e's rows, with W1 its forward weight and wgrad_input the received tokens:
  *
@@ -231,10 +231,15 @@ void nvte_ep_combine_gemm_bwd(
  *
  *  Requirements: see the file overview.
  *
- *  Schedule (FC1 dgrad, then unsignaled combine overlaps wgrad; combine_bwd_num_sms; time --->):
+ *  Schedule with weight_grad (FC1 dgrad, then the combine overlaps wgrad; combine_bwd_num_sms;
+ *  time --->):
  *      FC1 dgrad |--- all SMs ---|
  *      combine   |               |--- return dX, dprob ---|
  *      FC1 wgrad |               |--- other SMs ----------|
+ *
+ *  Schedule without weight_grad (FC1 dgrad leads, hidden chunks; combine_bwd_num_sms; time --->):
+ *      FC1 dgrad |--- other SMs ----------|
+ *      combine   |--- return dX, dprob ------|
  *
  *  \param[in,out] handle_mem             uint8 routing-state buffer.
  *  \param[in]     grad_gemm_out          [recv_capacity, 2 * ffn_dim] from
@@ -254,7 +259,8 @@ void nvte_ep_combine_gemm_bwd(
  *  \param[out]    grad_tokens            [T, hidden_dim] gradient of tokens.
  *  \param[out]    grad_topk_weights      [T, top_k] float32 gradient of topk_weights.
  *  \param[in,out] weight_grad            [num_local_experts, 2 * ffn_dim, hidden_dim] bfloat16 or
- *                                        float32 gradient of weight, or null.
+ *                                        float32 gradient of weight, or null; null on every rank
+ *                                        of the group or on none.
  *  \param[in]     accumulate_weight_grad Add to weight_grad instead of writing it.
  *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_workspace_size returns.
  *  \param[in]     layer_cfg              Per-layer EP configuration.

@@ -1829,6 +1829,7 @@ class TestMoeEpSequential(_EpTestCase):
             cases += [
                 (recipe, {"quantized_weights": True, "main_grad": torch.float32}),
                 (recipe, {"frozen": (3,)}),
+                (recipe, {"frozen": (1,)}),
                 (recipe, {"glu_interleave_size": None}),
             ]
         for recipe, settings in cases:

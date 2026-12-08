@@ -76,6 +76,7 @@ class FusedMoE(FusedOperation):
         FFN size multiple of 128).
       - Contiguous forward inputs.
       - EP within one NVLink domain.
+      - The FC1 weight frozen on every rank of the EP group or on none.
       - ``EpConfig`` ``alignment`` of 256, with the receive capacity a multiple of 256.
       - Recipe of none or ``MXFP8BlockScaling``, with an EP transport of the same precision.
 
