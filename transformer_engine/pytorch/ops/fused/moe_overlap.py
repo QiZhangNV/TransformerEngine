@@ -117,6 +117,9 @@ class FusedMoE(FusedOperation):
             if reason is not None:
                 raise RuntimeError(f"FusedMoE is not supported: {reason}.")
         self._mxfp8 = recipe is not None
+        # BF16 and MXFP8 differ in the EP transport, the GEMM operands, the tensors the backward
+        # reads and the buffers it writes. One operands object per precision holds those
+        # differences, so the forward and the backward read the same for both.
         self._operands = _Mxfp8Operands() if self._mxfp8 else _Bf16Operands()
         self._weight_quantizers = {1: {}, 3: {}}
         # The dispatch and combine share one EpBuffer; it is read from basic_ops[0] at each forward.
@@ -246,13 +249,14 @@ class FusedMoE(FusedOperation):
             # The backward GEMMs read the forward's expert layout.
             fc1_ctx.expert_token_offsets = expert_token_offsets
 
-    def _weight_operands(self, idx, columnwise):
+    def _weight_operands(self, idx, for_backward):
         """GEMM operands of the weight of the GroupedLinear at ``idx``, as ``_MxFp8WeightOperands``
-        or the BF16 weight. Prepared fresh at each forward."""
+        or the BF16 weight. The backward reads the columnwise MXFP8 operands, so it asks for them
+        here. Prepared fresh at each forward."""
         fc_op = self.basic_ops[idx]
         if self._mxfp8:
             return _mxfp8_weight_operands(
-                fc_op, fc_op.num_groups, columnwise, self._weight_quantizers[idx]
+                fc_op, fc_op.num_groups, for_backward, self._weight_quantizers[idx]
             )
         return _bf16_weight(fc_op, fc_op.num_groups)
 
@@ -284,7 +288,7 @@ class FusedMoE(FusedOperation):
         )
         grad_recv_weights = torch.empty(rows, dtype=torch.float32, device=device)
 
-        fc2_wgrad = _CallWgrad()
+        fc2_wgrad = _WgradOperands()
         fc2_grads = grad_params(
             fc2_op, fc2_ctx, saved.act_out if act_columnwise is None else act_columnwise, "FC2",
             fc2_wgrad,
@@ -302,7 +306,7 @@ class FusedMoE(FusedOperation):
         grad_recv_weights_extra = basic_op_grad_extra_outputs[0][1]
         if grad_recv_weights_extra is not None:
             grad_recv_weights.add_(grad_recv_weights_extra.to(torch.float32))
-        fc1_wgrad = _CallWgrad()
+        fc1_wgrad = _WgradOperands()
         fc1_grads = grad_params(
             fc1_op, fc1_ctx,
             operands.fc1_wgrad_input(saved.recv_tokens, rows, hidden, device)
@@ -579,9 +583,11 @@ def _bf16_grad_output(grad_output) -> torch.Tensor:
     return maybe_dequantize(grad_output, torch.bfloat16).contiguous()
 
 
-class _CallWgrad(dict):
-    """Keyword arguments of a weight gradient computed inside a backward call, passed as
-    ``**wgrad``. Its wgrad factory only records the operands; the call runs the kernel."""
+class _WgradOperands(dict):
+    """Operands of a weight gradient the overlapped backward call computes itself, as the keyword
+    arguments of that call. The shared grouped-MLP backward runs as usual and owns main_grad
+    accumulation, frozen weights and the gradient order; its GEMM function records the operands
+    here instead of launching a GEMM. Empty, and so passing nothing, for a frozen weight."""
 
     def gemm_fn_factory(self, num_groups: int, weight_shape) -> Callable:
         """Wgrad factory that records the operands of a weight of shape ``weight_shape``."""

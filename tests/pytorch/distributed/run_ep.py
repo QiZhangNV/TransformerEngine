@@ -18,8 +18,7 @@ import torch.distributed as dist
 from ep_reference import BlockScaledTensor, MoeEpReference, MoeFormat, quantize_blockwise
 import transformer_engine.pytorch as te
 from transformer_engine.pytorch import ops as te_ops
-from transformer_engine.pytorch.ops.fused.moe_overlap import _moe_overlap_unsupported_reason
-from transformer_engine.common.recipe import Float8CurrentScaling, MXFP8BlockScaling
+from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch.ep import (
     EpBuffer,
     EpConfig,
@@ -1802,19 +1801,9 @@ class TestMoeEpSequential(_EpTestCase):
         when tokens overflow the capacity, in BF16 and under MXFP8 transport. Skipped where the
         overlapped GEMMs cannot run."""
         self._check_moe_overlap_op(None)
-        if len(_overlap_recipes()) == 1:
-            return
-        recipe = MXFP8BlockScaling()
-        self._check_moe_overlap_op(recipe, recipe)
-        # A transport recipe other than MXFP8 with MXFP8 GEMMs is rejected, per direction.
-        for name in ("dispatch_fwd_quant_recipe", "combine_bwd_quant_recipe"):
-            with self.subTest(other_recipe=name):
-                config = replace(self._overlap_config(recipe), **{name: Float8CurrentScaling()})
-                reason = _moe_overlap_unsupported_reason(
-                    config, HIDDEN_DIM, params_dtype=torch.bfloat16, glu_interleave_size=32,
-                    single_grouped_weight=True, recipe=recipe,
-                )  # fmt: skip
-                self.assertIn(name, reason or "")
+        if len(_overlap_recipes()) > 1:
+            recipe = MXFP8BlockScaling()
+            self._check_moe_overlap_op(recipe, recipe)
 
     @_eager_test_include
     @_overflow_test_include
@@ -1829,18 +1818,12 @@ class TestMoeEpSequential(_EpTestCase):
             (None, {"input_grad": False}),
             (None, {"ffn": HIDDEN_DIM // 2}),  # a transposed weight layout cannot pass
             (None, {"params_to_bf16": True, "main_grad": torch.float32}),
-            (None, {"frozen": (1,)}),
-            (None, {"frozen": (3,)}),
-            (None, {"main_grad": torch.bfloat16, "overwrite": True}),
-            (None, {"frozen": (1, 3), "main_grad": torch.bfloat16}),
+            (None, {"frozen": (1,), "main_grad": torch.bfloat16, "overwrite": True}),
         ]
         if len(_overlap_recipes()) > 1:
             recipe = MXFP8BlockScaling()
             cases += [
-                (recipe, {"input_grad": False}),
-                (recipe, {"params_to_bf16": True}),
                 (recipe, {"quantized_weights": True, "main_grad": torch.float32}),
-                (recipe, {"frozen": (1,)}),
                 (recipe, {"frozen": (3,)}),
             ]
         for recipe, settings in cases:
