@@ -149,6 +149,11 @@ def _overlap_ep_config(**overrides):
         ({}, {"activation": "ScaledGeGLU"}, "SwiGLU"),
         ({}, {"glu_interleave_size": 16}, "glu_interleave_size 32"),
         ({}, {"glu_interleave_size": None}, None),
+        (
+            {},
+            {"glu_interleave_size": None, "ffn_hidden_size": 192},
+            "ffn_hidden_size to be a multiple of 128",
+        ),
         ({}, {"recipe": MXFP8BlockScaling()}, None),
         ({}, {"recipe": MXFP8BlockScaling(), "glu_interleave_size": None}, None),
         (
@@ -185,10 +190,15 @@ def test_moe_overlap_unsupported_reason(monkeypatch, config_overrides, reason_ov
     from transformer_engine.pytorch.ops.fused import moe_overlap
 
     monkeypatch.setattr(moe_overlap.FusedMoE, "is_supported", classmethod(lambda cls: True))
-    kwargs = dict(params_dtype=torch.bfloat16, glu_interleave_size=32, single_grouped_weight=True)
+    kwargs = dict(
+        ffn_hidden_size=1024,
+        params_dtype=torch.bfloat16,
+        glu_interleave_size=32,
+        single_grouped_weight=True,
+    )
     kwargs.update(reason_overrides)
     reason = moe_overlap._moe_overlap_unsupported_reason(
-        _overlap_ep_config(**config_overrides), 1024, **kwargs
+        _overlap_ep_config(**config_overrides), **kwargs
     )
     if expected is None:
         assert reason is None

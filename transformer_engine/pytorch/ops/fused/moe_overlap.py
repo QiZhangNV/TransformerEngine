@@ -61,7 +61,7 @@ _TILE = 256
 # of this to bound how many are compiled.
 _EAGER_ROW_BUCKET = 1024
 _SF_VEC = MXFP8_BLOCK_SCALING_SIZE
-# Width of the alternating FC1 gate and up blocks, the other GLU layout the GEMMs take.
+# Width of the FC1 gate and up blocks of the interleaved GLU layout.
 _GLU_BLOCK = 32
 
 
@@ -75,7 +75,8 @@ class FusedMoE(FusedOperation):
       - Packed weights (``single_grouped_weight=True``) without bias: BF16 parameters, or MXFP8
         primary weights (``quantized_model_init``) under ``MXFP8BlockScaling``.
       - ``ScaledSwiGLU`` with ``glu_interleave_size`` of 32 (the FC1 gate and up rows in
-        alternating blocks of 32) or of ``None`` (the gate rows then the up rows).
+        alternating blocks of 32) or of ``None`` (the gate rows then the up rows, which needs an
+        FFN size multiple of 128).
       - Contiguous forward inputs.
       - EP within one NVLink domain.
       - ``EpConfig`` ``alignment`` of 256, with the receive capacity a multiple of 256.
@@ -750,7 +751,7 @@ def _moe_overlap_unsupported_reason(
         Activation between the GroupedLinear ops.
     glu_interleave_size : int, optional
         ``glu_interleave_size`` of the ``ScaledSwiGLU``: 32 or ``None``. ``None`` stores the FC1
-        gate rows then the up rows.
+        gate rows then the up rows and needs an ``ffn_hidden_size`` multiple of 128.
     bias : bool, default = ``False``
         Whether the GroupedLinear ops have biases.
     single_grouped_weight : bool, default = ``False``
@@ -804,6 +805,8 @@ def _moe_overlap_unsupported_reason(
         return "needs the SwiGLU activation"
     if glu_interleave_size not in (_GLU_BLOCK, None):
         return f"needs glu_interleave_size {_GLU_BLOCK} or None"
+    if glu_interleave_size is None and ffn_hidden_size % 128 != 0:
+        return "glu_interleave_size None needs ffn_hidden_size to be a multiple of 128"
     if not single_grouped_weight:
         return "needs single_grouped_weight=True"
     if bias:

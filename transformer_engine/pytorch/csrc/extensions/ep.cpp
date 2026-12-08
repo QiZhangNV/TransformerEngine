@@ -408,8 +408,8 @@ namespace {
 
 NVTEEpLayerConfig make_layer_cfg(int64_t top_k, int64_t dispatch_output_per_expert_alignment,
                                  DType topk_idx_dtype = DType::kInt32,
-                                 bool allow_nondeterministic = false,
-                                 bool glu_gate_then_up = false) {
+                                 bool glu_gate_then_up = false,
+                                 bool allow_nondeterministic = false) {
   return NVTEEpLayerConfig{
       .struct_size = sizeof(NVTEEpLayerConfig),
       .top_k = static_cast<int>(top_k),
@@ -1015,8 +1015,7 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
   auto total_recv_tokens_te = makeTransformerEngineTensor(total_recv_tokens);
   const NVTECommWindow tokens_win = symm_input ? make_input_window(tokens) : kNoWindow;
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
-                                  get_contiguous_topk_idx_te_dtype(topk_idx),
-                                  /*allow_nondeterministic=*/false, glu_gate_then_up);
+                                  get_contiguous_topk_idx_te_dtype(topk_idx), glu_gate_then_up);
   // Forward: no weight gradient.
   auto workspace_t =
       overlap_workspace(hidden, ffn, num_experts, rows, false, mxfp8, layer_cfg, tokens_per_expert);
@@ -1137,8 +1136,8 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
   WeightGradTensors wgrad(wgrad_input, weight_grad);
   const NVTECommWindow grad_result_win = symm_input ? make_input_window(grad_result) : kNoWindow;
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
-                                  get_topk_idx_te_dtype(topk_idx_dtype),
-                                  /*allow_nondeterministic=*/!deterministic, glu_gate_then_up);
+                                  get_topk_idx_te_dtype(topk_idx_dtype), glu_gate_then_up,
+                                  /*allow_nondeterministic=*/!deterministic);
   // FC2 weight is [experts, hidden, ffn]; size the wgrad region when a weight gradient is written.
   const NVTEShape weight_shape = weight_te.shape();
   auto workspace_t =

@@ -60,7 +60,7 @@ extern "C" {
 /*! \brief Dispatch overlapped with the first grouped GEMM and SwiGLU.
  *
  *  Per expert slab e: gemm_out = recv_tokens @ weight[e]^T and
- *  act_out = silu(gate) * up * recv_topk_weights, gate and up being the halves of gemm_out that
+ *  act_out = silu(gate) * up * recv_topk_weights, gate and up being halves of gemm_out paired as
  *  layer_cfg->glu_gate_then_up selects. MXFP8 tokens: tokens, recv_tokens, weight and act_out are
  *  MXFP8 and act_out is silu(gate) * up, the routing weights left to nvte_ep_combine_gemm_fwd.
  *
