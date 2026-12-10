@@ -1464,10 +1464,6 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   scratch_spec.wgrad_bytes = wgrad1_bytes + (wgrad2 ? wgrad2->layout.total_bytes : 0);
   scratch_spec.chunk_flag_words = flag_words;
   GemmScratch scratch = claim_scratch(ws_base, ws_bytes, layout.total_bytes, scratch_spec);
-  GemmScratch scratch2 = scratch;
-  if (wgrad2) {
-    scratch2.wgrad = scratch.wgrad + wgrad1_bytes;
-  }
   if (plain) {
     scratch.init_ready_chunk_flags(layout, flag_words);
   } else {
@@ -1477,13 +1473,17 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
     scratch.init_wgrad_counter(wgrad->layout);
   }
   if (wgrad2) {
-    scratch.init_wgrad_counter(wgrad2->layout, scratch2.wgrad);
+    scratch.init_wgrad_counter(wgrad2->layout, scratch.wgrad + wgrad1_bytes);
   }
   scratch.bind_expert_offsets(expert_token_offsets);
   if (requant) {
     scratch.init_requant_offsets(hidden);
   }
   ep::init_workspace(scratch.init, stream);
+  GemmScratch scratch2 = scratch;
+  if (wgrad2) {
+    scratch2.wgrad = scratch.wgrad + wgrad1_bytes;
+  }
 
   auto a = wrap_rowwise(grad_gemm_out, true);
   auto d = wrap_rowwise(grad_recv_tokens, true);
