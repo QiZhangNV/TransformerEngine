@@ -114,7 +114,8 @@ void check_discrete_weight(NVTETensor weight, bool mxfp8, bool columnwise, size_
 // NCCL EP push tile (1024 bfloat16 elements or the row when shorter).
 size_t combine_chunk(size_t n, int configured) {
   NVTE_CHECK(n % kTileN == 0, "output columns (", n, ") must be a multiple of ", kTileN);
-  const size_t env_chunk = transformer_engine::getenv<size_t>("NVTE_EP_OVERLAP_COMBINE_CHUNK_COLS");
+  static const size_t env_chunk =
+      transformer_engine::getenv<size_t>("NVTE_EP_OVERLAP_COMBINE_CHUNK_COLS");
   const size_t chunk = env_chunk > 0 ? env_chunk : (configured > 0 ? static_cast<size_t>(configured) : 0);
   if (chunk == 0) return std::min<size_t>(n, 1024);
   NVTE_CHECK(chunk >= kTileN && chunk % kTileN == 0, "combine_chunk_hidden (", chunk,
@@ -807,10 +808,13 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
   {
     const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::dispatch_fwd_num_sms);
     ScratchSpec spec{ne, rows};
-    if (can_bf16_dispatch(&NVTEEpSmConfig::dispatch_fwd_num_sms)) {
-      spec.quant_flag_words = quant_flag_words(rows, ctx.signal_unit_tokens());
-    }
     consider(dispatch_fwd_config(ctx, rows, hidden_dim, 2 * ffn_dim, ne, mx), spec);
+    if (can_bf16_dispatch(&NVTEEpSmConfig::dispatch_fwd_num_sms)) {
+      const EpGemmContext bf16_ctx =
+          make_context(layer_cfg, &NVTEEpSmConfig::dispatch_fwd_num_sms, true);
+      spec.quant_flag_words = quant_flag_words(rows, bf16_ctx.signal_unit_tokens());
+      consider(dispatch_fwd_config(bf16_ctx, rows, hidden_dim, 2 * ffn_dim, ne, mx), spec);
+    }
   }
   // Forward combine: FC2.
   {
@@ -824,15 +828,22 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
     ScratchSpec spec{ne, rows};
     fc2_wgrad_bytes = wg ? wgrad_workspace_bytes(ctx, rows, hidden_dim, ffn_dim, ne, mx) : 0;
     spec.wgrad_bytes = fc2_wgrad_bytes;
-    if (can_bf16_dispatch(&NVTEEpSmConfig::dispatch_bwd_num_sms)) {
+    const bool bf16_bwd = can_bf16_dispatch(&NVTEEpSmConfig::dispatch_bwd_num_sms);
+    if (bf16_bwd) {
       spec.quant_flag_words = quant_flag_words(rows, ctx.signal_unit_tokens());
     }
-    ep::EpDispatchGemmConfig config = combine_bwd_config(ctx, rows, hidden_dim, ffn_dim, ne, mx);
-    for (const bool deterministic : {false, true}) {
-      config.deterministic = deterministic;
-      spec.dprob_slots_bytes =
-          deterministic ? rows * ep::dprob_slots_per_row(ffn_dim) * sizeof(float) : 0;
-      consider(config, spec);
+    auto consider_bwd = [&](const EpGemmContext& c) {
+      ep::EpDispatchGemmConfig config = combine_bwd_config(c, rows, hidden_dim, ffn_dim, ne, mx);
+      for (const bool deterministic : {false, true}) {
+        config.deterministic = deterministic;
+        spec.dprob_slots_bytes =
+            deterministic ? rows * ep::dprob_slots_per_row(ffn_dim) * sizeof(float) : 0;
+        consider(config, spec);
+      }
+    };
+    consider_bwd(ctx);
+    if (bf16_bwd) {
+      consider_bwd(make_context(layer_cfg, &NVTEEpSmConfig::dispatch_bwd_num_sms, true));
     }
   }
   // Backward dispatch: FC1 dgrad, with FC1 wgrad [2 * ffn, hidden] and optional deferred FC2 wgrad.
