@@ -50,10 +50,12 @@ from ._loader import (
     compile_launch,
     fake_tensor,
     fp8_fake,
+    glu_activation,
     import_bf16_kernel,
     import_gemm_modules,
     is_sm107,
     prob_view,
+    ptrs_fake,
     register_function,
     rows_view,
     scale_fake,
@@ -63,7 +65,7 @@ from ._loader import (
 )
 
 # Activation of the FC1 GLU to the activation function of its backward epilogue.
-_BACKWARD_ACTIVATIONS = {"swiglu": "dswiglu"}
+_BACKWARD_ACTIVATIONS = {"swiglu": "dswiglu", "situglu": "dsituglu"}
 
 
 @dataclass(frozen=True)
@@ -83,7 +85,11 @@ class DispatchGemmConfig:
     h: bool = True  # MXFP8 backward: writes the columnwise h and its scales
     deterministic: bool = False  # backward: dprob in per-N-tile slots instead of atomics
     glu_gate_then_up: bool = False  # gate and up are whole halves of c, not 32-column blocks
+    discrete_weight: bool = False  # per-expert weight pointer tables int64[E]
+    descriptors_only: bool = False  # DISCRETE: write TMA descriptors only, no main GEMM
     activation: str = "swiglu"
+    situ_beta1: float | None = None
+    situ_beta2: float | None = None
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
 
@@ -93,6 +99,10 @@ class DispatchGemmConfig:
                 f"Activation {self.activation!r} is not supported by the dispatch grouped GEMMs;"
                 f" supported: {sorted(_BACKWARD_ACTIVATIONS)}."
             )
+        if self.activation == "situglu" and (not self.mxfp8 or is_sm107()):
+            raise NotImplementedError("SiTU-GLU in EP dispatch GEMMs requires MXFP8 on SM 10.0/10.3.")
+        if self.discrete_weight and is_sm107():
+            raise NotImplementedError("Discrete weights are supported on SM 10.0 / 10.3 only.")
 
     @property
     def mxfp8(self) -> bool:
@@ -137,20 +147,32 @@ def build_kernel(cfg: DispatchGemmConfig):
     backward_activation = _BACKWARD_ACTIVATIONS[cfg.activation]
     rubin = is_sm107()
     deterministic = {"deterministic": True} if cfg.backward and cfg.deterministic else {}
+    discrete_kwargs = (
+        {
+            "descriptors_only": cfg.descriptors_only,
+            "descriptors_prebuilt": not cfg.descriptors_only,
+        }
+        if cfg.discrete_weight
+        else {}
+    )
+    use_pdl = not cfg.descriptors_only
+    situ_kwargs = {"situ_beta1": cfg.situ_beta1} if cfg.activation == "situglu" else {}
     if cfg.mxfp8:
         # The TMA warp turns the received compact scales into the GEMM's layout per tile.
         common = {
-            **blockscaled_kwargs(cfg.num_experts),
+            **blockscaled_kwargs(cfg.num_experts, discrete_weight=cfg.discrete_weight),
             "streaming_signal_capacity": cfg.signal_capacity,
             "compact_sfa_sf_warp": True,
-            "use_pdl": True,
+            "use_pdl": use_pdl,
             "glu_layout": cfg.glu_layout,
+            **discrete_kwargs,
+            **situ_kwargs,
         }
         if cfg.backward:
             return _backward_kernel_class(True)(
                 discrete_col_sfd=True,
                 act_func=backward_activation,
-                launch_pdl_dependents_at_entry=True,
+                launch_pdl_dependents_at_entry=use_pdl,
                 **deterministic,
                 **common,
             )
@@ -179,9 +201,13 @@ def build_kernel(cfg: DispatchGemmConfig):
             discrete_col_sfd=False,
             enable_bias=False,
             device_layout=cfg.device_layout,
-            **_tail_trigger(),
+            **(_tail_trigger() if use_pdl else {}),
             **common,
         )
+    moe_utils = import_gemm_modules()[0]
+    weight_mode = (
+        moe_utils.MoEWeightMode.DISCRETE if cfg.discrete_weight else moe_utils.MoEWeightMode.DENSE
+    )
     common = {
         "acc_dtype": cutlass.Float32,
         "use_2cta_instrs": True,
@@ -189,28 +215,27 @@ def build_kernel(cfg: DispatchGemmConfig):
         "cluster_shape_mn": CLUSTER_MN,
         "vectorized_f32": False,
         "expert_cnt": cfg.num_experts,
+        "weight_mode": weight_mode,
         "use_dynamic_sched": True,
         "streaming_signal_capacity": cfg.signal_capacity,
-        "use_pdl": True,
+        "use_pdl": use_pdl,
         "glu_layout": cfg.glu_layout,
+        **discrete_kwargs,
     }
     if cfg.backward:
-        moe_utils = import_gemm_modules()[0]
         return _backward_kernel_class(False)(
-            weight_mode=moe_utils.MoEWeightMode.DENSE,
             act_func=backward_activation,
-            launch_pdl_dependents_at_entry=True,
+            launch_pdl_dependents_at_entry=use_pdl,
             **deterministic,
             **common,
         )
-    kernel_class, moe_utils = import_bf16_kernel("dispatch_fwd")
+    kernel_class, _ = import_bf16_kernel("dispatch_fwd")
     return kernel_class(
-        weight_mode=moe_utils.MoEWeightMode.DENSE,
         act_func=cfg.activation,
         generate_c=True,
         enable_bias=False,
         device_layout=cfg.device_layout,
-        **_tail_trigger(),
+        **(_tail_trigger() if use_pdl else {}),
         **common,
     )
 
@@ -237,24 +262,29 @@ def _dprob_view(cfg: DispatchGemmConfig, dprob, rows, n_slots):
 
 
 def _compile_forward(cfg: DispatchGemmConfig):
-    """FC1: SwiGLU GEMM with the weight [experts, n, k], writing ``c`` and ``d``."""
+    """FC1: GLU GEMM with weight [experts, n, k] (or discrete int64[E] ptrs), writing ``c``, ``d``."""
     kernel, (rows, k, n, experts, num_clusters), tail = _prologue(cfg)
     d_cols = n // 2
+    discrete = cfg.discrete_weight
 
     @cute.jit
     def launch(a, b, c, d, expert_row_ends, alpha, prob, workspace, stream):
-        weight = weight_view(b, n, k, experts, n_major=False)
+        b_arg = b.iterator if cutlass.const_expr(discrete) else weight_view(b, n, k, experts, n_major=False)
+        b_n = cutlass.Int32(n) if cutlass.const_expr(discrete) else cutlass.Int32(0)
+        b_k = cutlass.Int32(k) if cutlass.const_expr(discrete) else cutlass.Int32(0)
+        b_stride = cutlass.Int64(k) if cutlass.const_expr(discrete) else cutlass.Int64(0)
         kernel(
-            rows_view(a, rows, k), weight, cutlass.Int32(0), cutlass.Int32(0), cutlass.Int64(0),
+            rows_view(a, rows, k), b_arg, b_n, b_k, b_stride,
             OperandMajorMode.K, workspace.iterator, rows_view(c, rows, n),
             rows_view(d, rows, d_cols), expert_row_ends, alpha, prob_view(prob, rows), None,
             num_clusters, stream,
         )  # fmt: skip
 
+    b_fake = ptrs_fake(experts) if discrete else fake_tensor(cutlass.BFloat16, (experts, n, k), (2, 1, 0), 16)
     return compile_launch(
         launch,
         fake_tensor(cutlass.BFloat16, (rows, k), (1, 0), 16),
-        fake_tensor(cutlass.BFloat16, (experts, n, k), (2, 1, 0), 16),
+        b_fake,
         fake_tensor(cutlass.BFloat16, (rows, n), (1, 0), 16),
         fake_tensor(cutlass.BFloat16, (rows, d_cols), (1, 0), 16),
         *tail,
@@ -262,26 +292,32 @@ def _compile_forward(cfg: DispatchGemmConfig):
 
 
 def _compile_backward(cfg: DispatchGemmConfig):
-    """FC2 data gradient with the forward weight [experts, k, n] read N-major, and SwiGLU backward
-    in the epilogue (unit alpha and beta)."""
+    """FC2 data gradient with forward weight [experts, k, n] (or discrete ptrs) read N-major, and
+    GLU backward in the epilogue (unit alpha and beta)."""
     kernel, (rows, k, n, experts, num_clusters), tail = _prologue(cfg)
     n_slots = dprob_n_slots(n) if cfg.deterministic else 1
+    discrete = cfg.discrete_weight
 
     @cute.jit
     def launch(a, b, c, d, dprob, expert_row_ends, alpha, prob, workspace, stream):
-        weight = weight_view(b, n, k, experts, n_major=True)
+        b_arg = b.iterator if cutlass.const_expr(discrete) else weight_view(b, n, k, experts, n_major=True)
+        b_n = cutlass.Int32(n) if cutlass.const_expr(discrete) else cutlass.Int32(0)
+        b_k = cutlass.Int32(k) if cutlass.const_expr(discrete) else cutlass.Int32(0)
+        b_stride = cutlass.Int64(n) if cutlass.const_expr(discrete) else cutlass.Int64(0)
+        b_major = OperandMajorMode.MN if cutlass.const_expr(discrete) else OperandMajorMode.K
         dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
         kernel(
-            rows_view(a, rows, k), weight, cutlass.Int32(0), cutlass.Int32(0), cutlass.Int64(0),
-            OperandMajorMode.K, workspace.iterator, rows_view(c, rows, 2 * n),
+            rows_view(a, rows, k), b_arg, b_n, b_k, b_stride,
+            b_major, workspace.iterator, rows_view(c, rows, 2 * n),
             rows_view(d, rows, 2 * n), expert_row_ends, alpha, alpha, prob_view(prob, rows),
             dprob_out, cutlass.Float32(0.0), None, num_clusters, stream,
         )  # fmt: skip
 
+    b_fake = ptrs_fake(experts) if discrete else fake_tensor(cutlass.BFloat16, (experts, k, n), (2, 1, 0), 16)
     return compile_launch(
         launch,
         fake_tensor(cutlass.BFloat16, (rows, k), (1, 0), 16),
-        fake_tensor(cutlass.BFloat16, (experts, k, n), (2, 1, 0), 16),
+        b_fake,
         fake_tensor(cutlass.BFloat16, (rows, 2 * n), (1, 0), 16),
         fake_tensor(cutlass.BFloat16, (rows, 2 * n), (1, 0), 16),
         fake_tensor(cutlass.Float32, (rows * n_slots,), (0,), 16),
@@ -290,26 +326,45 @@ def _compile_backward(cfg: DispatchGemmConfig):
 
 
 def _compile_forward_mxfp8(cfg: DispatchGemmConfig):
-    """MXFP8 FC1: SwiGLU GEMM writing the BF16 ``c`` and the E4M3 ``d`` with its scales."""
+    """MXFP8 FC1: GLU GEMM writing the BF16 ``c`` and the E4M3 ``d`` with its scales."""
     kernel, (rows, k, n, experts, num_clusters), tail = _prologue(cfg)
     d_cols = n // 2
+    discrete = cfg.discrete_weight
+    is_situ = cfg.activation == "situglu"
+    situ_beta1 = cutlass.Float32(cfg.situ_beta1) if is_situ else cutlass.Float32(4.0)
+    situ_beta2 = cutlass.Float32(cfg.situ_beta2) if is_situ else cutlass.Float32(25.0)
 
     @cute.jit
     def launch(a, b, sfb, sfa, c, d, sfd, expert_row_ends, alpha, norm_const, workspace, stream):
-        weight = weight_view(b, n, k, experts, n_major=False)
-        kernel(
-            rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
-            cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, rows_view(c, rows, n),
-            rows_view(d, rows, d_cols), None, sfa, sfd, None, None, norm_const, expert_row_ends,
-            alpha, None, None, num_clusters, stream,
-        )  # fmt: skip
+        b_arg = b.iterator if cutlass.const_expr(discrete) else weight_view(b, n, k, experts, n_major=False)
+        sfb_arg = sfb.iterator if cutlass.const_expr(discrete) else sfb
+        b_n = cutlass.Int32(n) if cutlass.const_expr(discrete) else cutlass.Int32(0)
+        b_k = cutlass.Int32(k) if cutlass.const_expr(discrete) else cutlass.Int32(0)
+        b_stride = cutlass.Int64(k) if cutlass.const_expr(discrete) else cutlass.Int64(0)
+        if cutlass.const_expr(is_situ):
+            kernel(
+                rows_view(a, rows, k), b_arg, sfb_arg, b_n, b_k,
+                b_stride, OperandMajorMode.K, workspace.iterator, rows_view(c, rows, n),
+                rows_view(d, rows, d_cols), None, sfa, sfd, None, None, norm_const, expert_row_ends,
+                alpha, None, None, num_clusters, stream,
+                situ_beta1=situ_beta1, situ_beta2=situ_beta2,
+            )  # fmt: skip
+        else:
+            kernel(
+                rows_view(a, rows, k), b_arg, sfb_arg, b_n, b_k,
+                b_stride, OperandMajorMode.K, workspace.iterator, rows_view(c, rows, n),
+                rows_view(d, rows, d_cols), None, sfa, sfd, None, None, norm_const, expert_row_ends,
+                alpha, None, None, num_clusters, stream,
+            )  # fmt: skip
 
     row_ends, alpha, _, workspace = tail
+    b_fake = ptrs_fake(experts) if discrete else fp8_fake((experts, n, k), (2, 1, 0))
+    sfb_fake = ptrs_fake(experts) if discrete else scale_fake(experts * n, k)
     return compile_launch(
         launch,
         fp8_fake((rows, k), (1, 0)),
-        fp8_fake((experts, n, k), (2, 1, 0)),
-        scale_fake(experts * n, k),
+        b_fake,
+        sfb_fake,
         scale_fake(rows, k),
         fake_tensor(cutlass.BFloat16, (rows, n), (1, 0), 16),
         fp8_fake((rows, d_cols), (1, 0)),
@@ -328,25 +383,45 @@ def _optional_rows_view(t, rows, cols):
 
 def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
     """MXFP8 FC2 data gradient with the columnwise forward weight [experts, k, n] read N-major,
-    SwiGLU backward in the epilogue, and the forward activation recomputed columnwise."""
+    GLU backward in the epilogue, and the forward activation recomputed columnwise."""
     kernel, (rows, k, n, experts, num_clusters), tail = _prologue(cfg)
     n_slots = dprob_n_slots(n) if cfg.deterministic else 1
+    discrete = cfg.discrete_weight
+    is_situ = cfg.activation == "situglu"
+    situ_beta1 = cfg.situ_beta1 if is_situ else 4.0
+    situ_beta2 = cfg.situ_beta2 if is_situ else 25.0
 
     @cute.jit
     def launch(
         a, b, sfb, sfa, c, d, d_col, sfd_row, sfd_col, h, sfh_col, dprob, expert_row_ends, alpha,
         prob, norm_const, workspace, stream,
     ):  # fmt: skip
-        weight = weight_view(b, n, k, experts, n_major=True)
+        b_arg = b.iterator if cutlass.const_expr(discrete) else weight_view(b, n, k, experts, n_major=True)
+        sfb_arg = sfb.iterator if cutlass.const_expr(discrete) else sfb
+        b_n = cutlass.Int32(n) if cutlass.const_expr(discrete) else cutlass.Int32(0)
+        b_k = cutlass.Int32(k) if cutlass.const_expr(discrete) else cutlass.Int32(0)
+        b_stride = cutlass.Int64(n) if cutlass.const_expr(discrete) else cutlass.Int64(0)
+        b_major = OperandMajorMode.MN if cutlass.const_expr(discrete) else OperandMajorMode.K
         dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
-        kernel(
-            rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
-            cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, rows_view(c, rows, 2 * n),
-            rows_view(d, rows, 2 * n), _optional_rows_view(d_col, rows, 2 * n), sfa, sfd_row,
-            sfd_col, None, norm_const, expert_row_ends, alpha, alpha, prob_view(prob, rows),
-            dprob_out, None, num_clusters, stream,
-            h_tensor=_optional_rows_view(h, rows, n), sfh_col_tensor=sfh_col,
-        )  # fmt: skip
+        if cutlass.const_expr(is_situ):
+            kernel(
+                rows_view(a, rows, k), b_arg, sfb_arg, b_n, b_k,
+                b_stride, b_major, workspace.iterator, rows_view(c, rows, 2 * n),
+                rows_view(d, rows, 2 * n), _optional_rows_view(d_col, rows, 2 * n), sfa, sfd_row,
+                sfd_col, None, norm_const, expert_row_ends, alpha, alpha, prob_view(prob, rows),
+                dprob_out, None, num_clusters, stream,
+                situ_beta1=situ_beta1, situ_beta2=situ_beta2,
+                h_tensor=_optional_rows_view(h, rows, n), sfh_col_tensor=sfh_col,
+            )  # fmt: skip
+        else:
+            kernel(
+                rows_view(a, rows, k), b_arg, sfb_arg, b_n, b_k,
+                b_stride, b_major, workspace.iterator, rows_view(c, rows, 2 * n),
+                rows_view(d, rows, 2 * n), _optional_rows_view(d_col, rows, 2 * n), sfa, sfd_row,
+                sfd_col, None, norm_const, expert_row_ends, alpha, alpha, prob_view(prob, rows),
+                dprob_out, None, num_clusters, stream,
+                h_tensor=_optional_rows_view(h, rows, n), sfh_col_tensor=sfh_col,
+            )  # fmt: skip
 
     @cute.jit
     def launch_rubin(
@@ -366,11 +441,13 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
         )  # fmt: skip
 
     row_ends, alpha, prob, workspace = tail
+    b_fake = ptrs_fake(experts) if discrete else fp8_fake((experts, k, n), (2, 1, 0))
+    sfb_fake = ptrs_fake(experts) if discrete else scale_fake(experts * n, k)
     return compile_launch(
         launch_rubin if is_sm107() else launch,
         fp8_fake((rows, k), (1, 0)),
-        fp8_fake((experts, k, n), (2, 1, 0)),
-        scale_fake(experts * n, k),
+        b_fake,
+        sfb_fake,
         scale_fake(rows, k),
         fake_tensor(cutlass.BFloat16, (rows, 2 * n), (1, 0), 16),
         fp8_fake((rows, 2 * n), (1, 0)),
@@ -397,35 +474,38 @@ _COMPILERS = {
 
 
 def _config(rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment,
-            device_layout, d_col, h, deterministic, glu_gate_then_up):  # fmt: skip
+            device_layout, d_col, h, deterministic, glu_gate_then_up, discrete_weight=False,
+            descriptors_only=False):  # fmt: skip
     """Build a DispatchGemmConfig from the entry-point arguments."""
+    activation, situ_beta1, situ_beta2 = glu_activation()
     return DispatchGemmConfig(
         rows, k, n, num_experts, num_clusters, bool(backward), int(scaling_mode), token_alignment,
         bool(device_layout), bool(d_col), bool(h), bool(deterministic), bool(glu_gate_then_up),
+        bool(discrete_weight), bool(descriptors_only), activation, situ_beta1, situ_beta2,
     )  # fmt: skip
 
 
 def get_ep_dispatch_gemm_workspace_layout(
     rows, k, n, num_experts, num_clusters, backward, scaling_mode=DELAYED_TENSOR_SCALING,
     token_alignment=ROWS_PER_TILE, device_layout=False, d_col=True, h=True, deterministic=False,
-    glu_gate_then_up=False,
+    glu_gate_then_up=False, discrete_weight=False, descriptors_only=False,
 ):  # fmt: skip
     """[total bytes, counter, signal, state] byte offsets of the workspace of this configuration."""
     return list(workspace_layout(_config(
         rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment, device_layout,
-        d_col, h, deterministic, glu_gate_then_up,
+        d_col, h, deterministic, glu_gate_then_up, discrete_weight, descriptors_only,
     )))  # fmt: skip
 
 
 def get_ep_dispatch_gemm_function(
     fn_name, rows, k, n, num_experts, num_clusters, backward, scaling_mode=DELAYED_TENSOR_SCALING,
     token_alignment=ROWS_PER_TILE, device_layout=False, d_col=True, h=True, deterministic=False,
-    glu_gate_then_up=False,
+    glu_gate_then_up=False, discrete_weight=False, descriptors_only=False,
 ) -> bool:  # fmt: skip
     """Compile and register the GEMM of this configuration as ``fn_name``; return whether it is."""
     cfg = _config(
         rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment, device_layout,
-        d_col, h, deterministic, glu_gate_then_up,
+        d_col, h, deterministic, glu_gate_then_up, discrete_weight, descriptors_only,
     )  # fmt: skip
     compile_fn = _COMPILERS[cfg.backward, cfg.mxfp8]
     return register_function(fn_name, lambda: compile_fn(cfg), "EP dispatch grouped GEMM")

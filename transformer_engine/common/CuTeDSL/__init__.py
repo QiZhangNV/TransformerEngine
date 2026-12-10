@@ -36,6 +36,7 @@ def _register_ep_backends():
             dispatch_gemm,
             combine_gemm,
             wgrad_gemm,
+            quantize,
         )
 
         for function in (
@@ -45,6 +46,8 @@ def _register_ep_backends():
             combine_gemm.get_ep_combine_gemm_workspace_layout,
             wgrad_gemm.get_ep_wgrad_function,
             wgrad_gemm.get_ep_wgrad_workspace_layout,
+            wgrad_gemm.get_ep_wgrad_reads_descriptors,
+            quantize.get_ep_quantize_function,
         ):
             tvm_ffi.register_global_func(function.__name__, function, override=True)
     except Exception as e:  # pylint: disable=broad-exception-caught

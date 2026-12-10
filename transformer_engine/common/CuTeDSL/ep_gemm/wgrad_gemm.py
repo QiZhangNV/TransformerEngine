@@ -35,6 +35,7 @@ from ._loader import (
     fp8_fake,
     import_gemm_modules,
     is_sm107,
+    ptrs_fake,
     register_function,
     scale_fake,
     wide_bf16_wgrad_kernel,
@@ -57,6 +58,8 @@ class WgradConfig:
     token_alignment: int = 0  # rows per expert slab are a multiple of it
     routed_tokens: int = 0  # rows a rank receives on average
     signal_unit_tokens: int = 0  # rows per dispatch flag the launch takes, 0: none
+    discrete_weight: bool = False  # per-expert weight_grad pointers int64[E] instead of [E, m, n]
+    descriptors_only: bool = False  # write per-expert descriptors only, no main GEMM
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
 
@@ -66,6 +69,8 @@ class WgradConfig:
                 "An MXFP8 weight gradient takes no dispatch flags: it reads operands that the GEMM"
                 " before it writes."
             )
+        if self.discrete_weight and is_sm107():
+            raise NotImplementedError("Discrete weights are supported on SM 10.0 / 10.3 only.")
 
     @property
     def mxfp8(self) -> bool:
@@ -82,7 +87,7 @@ class WgradConfig:
     def wide(self) -> bool:
         """Whether the launch runs the 256 x 512 BF16 kernel: a written BF16 weight gradient on
         whose shape it implements, with no wait on the dispatch flags."""
-        if self.mxfp8 or self.accumulate or self.fp32_out or self.waits_on_signal:
+        if self.discrete_weight or self.mxfp8 or self.accumulate or self.fp32_out or self.waits_on_signal:
             return False
         return wide_bf16_wgrad_kernel().can_implement(self.m, self.n)
 
@@ -125,7 +130,7 @@ def _global_descriptor_kernel(cfg: WgradConfig):
     """Class of an MXFP8 weight gradient written in BF16, which reads global descriptors: the one
     keeping A across the N tiles of an expert where cuDNN FE prefers it (short experts on
     average), else the dense one; None for the others."""
-    if cfg.accumulate or cfg.fp32_out:
+    if cfg.accumulate or cfg.fp32_out or cfg.discrete_weight:
         return None
     _, dense, reuse, _ = _mxfp8_kernels()
     shape = {"ab_bits": 8, "c_bits": 16, "has_global_scale": False}
@@ -138,6 +143,13 @@ def _global_descriptor_kernel(cfg: WgradConfig):
     return dense
 
 
+def reads_descriptors(cfg: WgradConfig) -> bool:
+    """Whether ``cfg`` reads per-expert descriptors built by a ``descriptors_only`` launch."""
+    if cfg.discrete_weight:
+        return True
+    return cfg.mxfp8 and _global_descriptor_kernel(cfg) is None
+
+
 def build_kernel(cfg: WgradConfig):
     """Weight-gradient kernel for ``cfg``. Persistent clusters claim output tiles from an atomic
     counter in the workspace, so launches sharing one workspace split the tiles across SMs. An
@@ -146,9 +158,9 @@ def build_kernel(cfg: WgradConfig):
 
     A launch with ``wait_primary_at_start`` waits for the kernel before it, then lets the kernel
     behind it start. Another launch follows one that did and reads nothing the kernel before it
-    writes: the global-descriptor kernels let the kernel behind them start at entry and wait at
-    exit; the others, which launch a helper kernel first, wait at start. A BF16 launch that waits
-    on the dispatch flags instead starts beside the kernel before it and waits for it at exit."""
+    writes: when descriptors are global or prebuilt, it triggers at entry and waits at exit so
+    concurrent wgrad launches overlap on the same stream."""
+    use_pdl = not cfg.descriptors_only
     common = {
         "acc_dtype": cutlass.Float32,
         "use_2cta_instrs": True,
@@ -157,14 +169,19 @@ def build_kernel(cfg: WgradConfig):
         "accumulate_on_output": cfg.accumulate,
         "expert_cnt": cfg.num_experts,
         "atomic_counter_claim": True,
-        "use_pdl": True,
+        "use_pdl": use_pdl,
     }
     if cfg.mxfp8:
         stock, _, _, moe_utils = _mxfp8_kernels()
         kernel_class = _global_descriptor_kernel(cfg)
         if kernel_class is None:
             kernel_class = stock
-            common["launch_pdl_dependents_at_entry"] = cfg.wait_primary_at_start
+            if not cfg.descriptors_only:
+                common["pdl_mode"] = (
+                    "wait_then_trigger" if cfg.wait_primary_at_start else "trigger_then_wait_at_exit"
+                )
+            common["descriptors_only"] = cfg.descriptors_only
+            common["descriptors_prebuilt"] = not cfg.descriptors_only
         else:
             common["pdl_mode"] = (
                 "wait_then_trigger" if cfg.wait_primary_at_start else "trigger_then_wait_at_exit"
@@ -174,7 +191,11 @@ def build_kernel(cfg: WgradConfig):
                 common["a_stages"] = kernel_class.a_stages_for(_padded_tokens(cfg), cfg.num_experts)
         return kernel_class(
             sf_vec_size=SF_VEC_SIZE,
-            weight_mode=moe_utils.MoEWeightMode.DENSE,
+            weight_mode=(
+                moe_utils.MoEWeightMode.DISCRETE
+                if cfg.discrete_weight
+                else moe_utils.MoEWeightMode.DENSE
+            ),
             input_order=moe_utils.WGradInputOrder.Tensor2D,
             **common,
         )
@@ -186,14 +207,28 @@ def build_kernel(cfg: WgradConfig):
             launch_pdl_dependents_at_entry=cfg.wait_primary_at_start,
         )
     module, moe_utils = import_gemm_modules("moe_grouped_gemm_wgrad")
-    if cfg.waits_on_signal:
-        common["pdl_mode"] = "trigger_then_wait_at_exit"
-        common["streaming_signal_rows"] = cfg.signal_unit_tokens
-    else:
-        common["launch_pdl_dependents_at_entry"] = cfg.wait_primary_at_start
+    discrete_kwargs = (
+        {
+            "descriptors_only": cfg.descriptors_only,
+            "descriptors_prebuilt": not cfg.descriptors_only,
+        }
+        if cfg.discrete_weight
+        else {}
+    )
+    if not cfg.descriptors_only:
+        if cfg.waits_on_signal:
+            common["pdl_mode"] = "trigger_then_wait_at_exit"
+            common["streaming_signal_rows"] = cfg.signal_unit_tokens
+        else:
+            common["launch_pdl_dependents_at_entry"] = cfg.wait_primary_at_start
     return module.MoEGroupedGemmWgradBF16Kernel(
-        weight_mode=moe_utils.MoEWeightMode.DENSE,
+        weight_mode=(
+            moe_utils.MoEWeightMode.DISCRETE
+            if cfg.discrete_weight
+            else moe_utils.MoEWeightMode.DENSE
+        ),
         input_order=moe_utils.WGradInputOrder.Tensor2D,
+        **discrete_kwargs,
         **common,
     )
 
@@ -209,20 +244,25 @@ def _compile(cfg: WgradConfig):
     """Compile the launch wrapper of ``cfg`` with TVM-FFI."""
     kernel = build_kernel(cfg)
     rows, m, n, experts, num_clusters = cfg.rows, cfg.m, cfg.n, cfg.num_experts, cfg.num_clusters
+    discrete = cfg.discrete_weight
+    out_dtype = cutlass.Float32 if cfg.fp32_out else cutlass.BFloat16
 
     def views(grad, x, weight_grad):
-        # grad^T as (m, rows), x as (rows, n), weight_grad as (experts, m, n).
-        return (
-            cute.make_tensor(grad.iterator, cute.make_layout((m, rows), stride=(1, m))),
-            cute.make_tensor(x.iterator, cute.make_layout((rows, n), stride=(n, 1))),
-            cute.make_tensor(
-                weight_grad.iterator, cute.make_layout((experts, m, n), stride=(m * n, n, 1))
-            ),
+        # grad^T as (m, rows), x as (rows, n), weight_grad as (experts, m, n) or discrete ptrs.
+        a = cute.make_tensor(grad.iterator, cute.make_layout((m, rows), stride=(1, m)))
+        b = cute.make_tensor(x.iterator, cute.make_layout((rows, n), stride=(n, 1)))
+        if cutlass.const_expr(discrete):
+            tmpl_ptr = cute.make_ptr(
+                out_dtype, weight_grad.iterator.toint(), cute.AddressSpace.gmem, assumed_align=16
+            )
+            tmpl = cute.make_tensor(tmpl_ptr, cute.make_layout((m, n), stride=(n, 1)))
+            return a, b, weight_grad.iterator, tmpl
+        out = cute.make_tensor(
+            weight_grad.iterator, cute.make_layout((experts, m, n), stride=(m * n, n, 1))
         )
+        return a, b, out, None
 
-    out_fake = fake_tensor(
-        cutlass.Float32 if cfg.fp32_out else cutlass.BFloat16, (experts, m, n), (2, 1, 0), 16
-    )
+    out_fake = ptrs_fake(experts) if discrete else fake_tensor(out_dtype, (experts, m, n), (2, 1, 0), 16)
     tail = (
         fake_tensor(cutlass.Int64, (experts,), (0,), 16),
         fake_tensor(cutlass.Uint8, (workspace_layout(cfg)[0],), (0,), 128),
@@ -236,7 +276,7 @@ def _compile(cfg: WgradConfig):
         def launch_mxfp8(
             grad, x, grad_scales, x_scales, weight_grad, expert_row_ends, workspace, counter, stream
         ):
-            a, b, out = views(grad, x, weight_grad)
+            a, b, out, out_single = views(grad, x, weight_grad)
             # Columnwise scales as (columns, rows / 32) over the per-expert swizzled atoms.
             sfa = cute.make_tensor(
                 grad_scales.iterator, cute.make_layout((m, k_scales), stride=(k_scales, 1))
@@ -244,10 +284,16 @@ def _compile(cfg: WgradConfig):
             sfb = cute.make_tensor(
                 x_scales.iterator, cute.make_layout((n, k_scales), stride=(k_scales, 1))
             )
-            kernel(
-                a, b, sfa, sfb, out, expert_row_ends, workspace, num_clusters, stream,
-                scheduler_counter=counter,
-            )  # fmt: skip
+            if cutlass.const_expr(discrete):
+                kernel(
+                    a, b, sfa, sfb, out, expert_row_ends, workspace, num_clusters, stream,
+                    out_single_expert=out_single, scheduler_counter=counter,
+                )  # fmt: skip
+            else:
+                kernel(
+                    a, b, sfa, sfb, out, expert_row_ends, workspace, num_clusters, stream,
+                    scheduler_counter=counter,
+                )  # fmt: skip
 
         return compile_launch(
             launch_mxfp8,
@@ -268,21 +314,34 @@ def _compile(cfg: WgradConfig):
 
     @cute.jit
     def launch(grad, x, weight_grad, expert_row_ends, workspace, counter, stream):
-        a, b, out = views(grad, x, weight_grad)
-        kernel(
-            a, b, out, expert_row_ends, workspace, num_clusters, stream, scheduler_counter=counter
-        )
+        a, b, out, out_single = views(grad, x, weight_grad)
+        if cutlass.const_expr(discrete):
+            kernel(
+                a, b, out, expert_row_ends, workspace, num_clusters, stream,
+                out_single_expert=out_single, scheduler_counter=counter,
+            )  # fmt: skip
+        else:
+            kernel(
+                a, b, out, expert_row_ends, workspace, num_clusters, stream,
+                scheduler_counter=counter,
+            )  # fmt: skip
 
     if not cfg.signal_unit_tokens:
         return compile_launch(launch, *fakes)
 
     @cute.jit
     def launch_signal(grad, x, weight_grad, expert_row_ends, workspace, counter, signal, stream):
-        a, b, out = views(grad, x, weight_grad)
-        kernel(
-            a, b, out, expert_row_ends, workspace, num_clusters, stream,
-            scheduler_counter=counter, streaming_signal=signal,
-        )  # fmt: skip
+        a, b, out, out_single = views(grad, x, weight_grad)
+        if cutlass.const_expr(discrete):
+            kernel(
+                a, b, out, expert_row_ends, workspace, num_clusters, stream,
+                out_single_expert=out_single, scheduler_counter=counter, streaming_signal=signal,
+            )  # fmt: skip
+        else:
+            kernel(
+                a, b, out, expert_row_ends, workspace, num_clusters, stream,
+                scheduler_counter=counter, streaming_signal=signal,
+            )  # fmt: skip
 
     signal_fake = fake_tensor(cutlass.Int32, (rows // cfg.signal_unit_tokens,), (0,), 4)
     return compile_launch(launch_signal, *fakes, signal_fake)
@@ -291,34 +350,53 @@ def _compile(cfg: WgradConfig):
 def _config(
     rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
     signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
+    discrete_weight=False, descriptors_only=False,
 ):  # fmt: skip
     """Build a WgradConfig from the entry-point arguments. A launch with signal_unit_tokens takes
     the dispatch flags and waits on them per tile."""
     return WgradConfig(
         rows, m, n, num_experts, num_clusters, bool(fp32_out), bool(accumulate), int(scaling_mode),
         bool(wait_primary_at_start), token_alignment, routed_tokens, int(signal_unit_tokens),
+        bool(discrete_weight), bool(descriptors_only),
     )  # fmt: skip
 
 
 def get_ep_wgrad_workspace_layout(
     rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
     signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
+    discrete_weight=False, descriptors_only=False,
 ):  # fmt: skip
     """[total bytes, counter offset] of the workspace of this configuration."""
     return list(workspace_layout(_config(
         rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
         signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
+        discrete_weight, descriptors_only,
     )))  # fmt: skip
+
+
+def get_ep_wgrad_reads_descriptors(
+    rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
+    signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
+    discrete_weight=False, descriptors_only=False,
+) -> bool:  # fmt: skip
+    """Whether ``cfg`` reads per-expert descriptors built by a ``descriptors_only`` launch."""
+    return reads_descriptors(_config(
+        rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
+        signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
+        discrete_weight, descriptors_only,
+    ))  # fmt: skip
 
 
 def get_ep_wgrad_function(
     fn_name, rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
     signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
+    discrete_weight=False, descriptors_only=False,
 ) -> bool:  # fmt: skip
     """Compile and register the weight gradient of this configuration as ``fn_name``; return
     whether it is."""
     cfg = _config(
         rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
         signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
+        discrete_weight, descriptors_only,
     )  # fmt: skip
     return register_function(fn_name, lambda: _compile(cfg), "EP weight-gradient grouped GEMM")

@@ -43,6 +43,7 @@ from ._loader import (
     import_gemm_modules,
     is_sm107,
     prob_view,
+    ptrs_fake,
     register_function,
     rows_view,
     scale_fake,
@@ -66,8 +67,14 @@ class CombineGemmConfig:
     scaling_mode: int = DELAYED_TENSOR_SCALING  # operand scaling (NVTEScalingMode)
     token_alignment: int = ROWS_PER_TILE  # rows per expert slab are a multiple of it
     grid_clusters: int = 0  # clusters launched (0: num_clusters), extras stop after the first chunk
+    discrete_weight: bool = False  # per-expert weight pointer tables int64[E]
+    descriptors_only: bool = False  # DISCRETE: write TMA descriptors only, no main GEMM
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
+
+    def __post_init__(self):
+        if self.discrete_weight and is_sm107():
+            raise NotImplementedError("Discrete weights are supported on SM 10.0 / 10.3 only.")
 
     @property
     def mxfp8(self) -> bool:
@@ -87,6 +94,14 @@ def build_kernel(cfg: CombineGemmConfig):
             caller_reset=True,
             clusters_beside_consumer=cfg.num_clusters,
         )
+    discrete_kwargs = (
+        {
+            "descriptors_only": cfg.descriptors_only,
+            "descriptors_prebuilt": not cfg.descriptors_only,
+        }
+        if cfg.discrete_weight
+        else {}
+    )
     if cfg.mxfp8 and is_sm107():
         module = import_gemm_modules("moe_blockscaled_grouped_gemm_quant_rubin")[0]
         return module.BlockScaledMoEGroupedGemmQuantKernel(
@@ -105,8 +120,9 @@ def build_kernel(cfg: CombineGemmConfig):
             discrete_col_sfd=False,
             enable_bias=False,
             streaming_output_notify=notify,
-            launch_pdl_dependents_at_entry=cfg.dependents_at_entry,
-            **blockscaled_kwargs(cfg.num_experts),
+            launch_pdl_dependents_at_entry=cfg.dependents_at_entry and not cfg.descriptors_only,
+            **blockscaled_kwargs(cfg.num_experts, discrete_weight=cfg.discrete_weight),
+            **discrete_kwargs,
         )
     kernel_class, _ = import_bf16_kernel("combine")
     return kernel_class(
@@ -118,10 +134,13 @@ def build_kernel(cfg: CombineGemmConfig):
         generate_c=False,
         enable_bias=False,
         expert_cnt=cfg.num_experts,
-        weight_mode=moe_utils.MoEWeightMode.DENSE,
+        weight_mode=(
+            moe_utils.MoEWeightMode.DISCRETE if cfg.discrete_weight else moe_utils.MoEWeightMode.DENSE
+        ),
         use_dynamic_sched=True,
         streaming_output_notify=notify,
-        launch_pdl_dependents_at_entry=cfg.dependents_at_entry,
+        launch_pdl_dependents_at_entry=cfg.dependents_at_entry and not cfg.descriptors_only,
+        **discrete_kwargs,
     )
 
 
@@ -141,23 +160,39 @@ def _compile(cfg: CombineGemmConfig):
     kernel = build_kernel(cfg)
     rows, k, n, experts = cfg.rows, cfg.k, cfg.n, cfg.num_experts
     num_clusters, backward = cfg.grid_clusters or cfg.num_clusters, cfg.backward
+    discrete = cfg.discrete_weight
 
     @cute.jit
     def launch(a, b, d, expert_row_ends, alpha, prob, workspace, stream):
-        weight = weight_view(b, n, k, experts, n_major=backward)
+        b_arg = b.iterator if cutlass.const_expr(discrete) else weight_view(b, n, k, experts, n_major=backward)
+        b_n = cutlass.Int32(n) if cutlass.const_expr(discrete) else cutlass.Int32(0)
+        b_k = cutlass.Int32(k) if cutlass.const_expr(discrete) else cutlass.Int32(0)
+        b_stride = (
+            cutlass.Int64(n if backward else k)
+            if cutlass.const_expr(discrete)
+            else cutlass.Int64(0)
+        )
+        b_major = (
+            OperandMajorMode.MN if cutlass.const_expr(discrete and backward) else OperandMajorMode.K
+        )
         d3 = rows_view(d, rows, n)
         kernel(
-            rows_view(a, rows, k), weight, cutlass.Int32(0), cutlass.Int32(0), cutlass.Int64(0),
-            OperandMajorMode.K, workspace.iterator, d3, d3, expert_row_ends, alpha, None,
+            rows_view(a, rows, k), b_arg, b_n, b_k, b_stride,
+            b_major, workspace.iterator, d3, d3, expert_row_ends, alpha, None,
             prob_view(prob, rows), num_clusters, stream,
         )  # fmt: skip
 
+    b_fake = (
+        ptrs_fake(experts)
+        if discrete
+        else fake_tensor(
+            cutlass.BFloat16, (experts, k, n) if backward else (experts, n, k), (2, 1, 0), 16
+        )
+    )
     return compile_launch(
         launch,
         fake_tensor(cutlass.BFloat16, (rows, k), (1, 0), 16),
-        fake_tensor(
-            cutlass.BFloat16, (experts, k, n) if backward else (experts, n, k), (2, 1, 0), 16
-        ),
+        b_fake,
         fake_tensor(cutlass.BFloat16, (rows, n), (1, 0), 16),
         *tail_fakes(rows, experts, workspace_layout(cfg)[0]),
     )
@@ -168,15 +203,27 @@ def _compile_mxfp8(cfg: CombineGemmConfig):
     kernel = build_kernel(cfg)
     rows, k, n, experts = cfg.rows, cfg.k, cfg.n, cfg.num_experts
     num_clusters, backward = cfg.grid_clusters or cfg.num_clusters, cfg.backward
+    discrete = cfg.discrete_weight
 
     @cute.jit
     def launch(a, b, sfb, sfa, d, expert_row_ends, alpha, prob, workspace, stream):
-        weight = weight_view(b, n, k, experts, n_major=backward)
+        b_arg = b.iterator if cutlass.const_expr(discrete) else weight_view(b, n, k, experts, n_major=backward)
+        sfb_arg = sfb.iterator if cutlass.const_expr(discrete) else sfb
+        b_n = cutlass.Int32(n) if cutlass.const_expr(discrete) else cutlass.Int32(0)
+        b_k = cutlass.Int32(k) if cutlass.const_expr(discrete) else cutlass.Int32(0)
+        b_stride = (
+            cutlass.Int64(n if backward else k)
+            if cutlass.const_expr(discrete)
+            else cutlass.Int64(0)
+        )
+        b_major = (
+            OperandMajorMode.MN if cutlass.const_expr(discrete and backward) else OperandMajorMode.K
+        )
         # The kernel builds a TMA atom for d_col but does not write it (no sfd), so alias it to d.
         d3 = rows_view(d, rows, n)
         kernel(
-            rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
-            cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, d3, d3, sfa, None, None,
+            rows_view(a, rows, k), b_arg, sfb_arg, b_n, b_k,
+            b_stride, b_major, workspace.iterator, d3, d3, sfa, None, None,
             None, None, expert_row_ends, alpha, None, None, prob_view(prob, rows),
             num_clusters, stream,
         )  # fmt: skip
@@ -192,11 +239,17 @@ def _compile_mxfp8(cfg: CombineGemmConfig):
             None, None, expert_row_ends, alpha, None, prob_view(prob, rows), num_clusters, stream,
         )  # fmt: skip
 
+    b_fake = (
+        ptrs_fake(experts)
+        if discrete
+        else fp8_fake((experts, k, n) if backward else (experts, n, k), (2, 1, 0))
+    )
+    sfb_fake = ptrs_fake(experts) if discrete else scale_fake(experts * n, k)
     return compile_launch(
         launch_rubin if is_sm107() else launch,
         fp8_fake((rows, k), (1, 0)),
-        fp8_fake((experts, k, n) if backward else (experts, n, k), (2, 1, 0)),
-        scale_fake(experts * n, k),
+        b_fake,
+        sfb_fake,
         scale_fake(rows, k),
         fake_tensor(cutlass.BFloat16, (rows, n), (1, 0), 16),
         *tail_fakes(rows, experts, workspace_layout(cfg)[0]),
@@ -205,34 +258,37 @@ def _compile_mxfp8(cfg: CombineGemmConfig):
 
 def _config(
     rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward, scaling_mode,
-    token_alignment, grid_clusters,
+    token_alignment, grid_clusters, discrete_weight=False, descriptors_only=False,
 ):  # fmt: skip
     """Build a CombineGemmConfig from the entry-point arguments."""
     return CombineGemmConfig(
         rows, k, n, num_experts, num_clusters, n_chunk, bool(dependents_at_entry), bool(backward),
-        int(scaling_mode), token_alignment, grid_clusters,
+        int(scaling_mode), token_alignment, grid_clusters, bool(discrete_weight),
+        bool(descriptors_only),
     )  # fmt: skip
 
 
 def get_ep_combine_gemm_workspace_layout(
     rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward,
     scaling_mode=DELAYED_TENSOR_SCALING, token_alignment=ROWS_PER_TILE, grid_clusters=0,
+    discrete_weight=False, descriptors_only=False,
 ):  # fmt: skip
     """[total bytes, signal offset, signal entries] of the workspace of this configuration."""
     return list(workspace_layout(_config(
         rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward, scaling_mode,
-        token_alignment, grid_clusters,
+        token_alignment, grid_clusters, discrete_weight, descriptors_only,
     )))  # fmt: skip
 
 
 def get_ep_combine_gemm_function(
     fn_name, rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward,
     scaling_mode=DELAYED_TENSOR_SCALING, token_alignment=ROWS_PER_TILE, grid_clusters=0,
+    discrete_weight=False, descriptors_only=False,
 ) -> bool:  # fmt: skip
     """Compile and register the GEMM of this configuration as ``fn_name``; return whether it is."""
     cfg = _config(
         rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward, scaling_mode,
-        token_alignment, grid_clusters,
+        token_alignment, grid_clusters, discrete_weight, descriptors_only,
     )  # fmt: skip
     compile_fn = _compile_mxfp8 if cfg.mxfp8 else _compile
     return register_function(fn_name, lambda: compile_fn(cfg), "EP grouped GEMM combine")

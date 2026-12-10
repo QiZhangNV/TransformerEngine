@@ -115,7 +115,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
                                NVTETensor recv_tokens_per_expert, NVTETensor expert_token_offsets,
                                NVTETensor total_recv_tokens, NVTETensor workspace,
                                NVTE_Activation_Type activation, const NVTEEpLayerConfig* layer_cfg,
-                               cudaStream_t stream);
+                               cudaStream_t stream, NVTETensor recv_tokens_bf16 = nullptr);
 
 /*! \brief Second grouped GEMM overlapped with the combine.
  *
@@ -215,7 +215,8 @@ void nvte_ep_combine_gemm_bwd(
     const NVTETensor expert_token_offsets, const NVTETensor weight, const NVTETensor wgrad_input,
     NVTETensor grad_expert_out, NVTETensor grad_gemm_out, NVTETensor grad_recv_topk_weights,
     NVTETensor act_out, NVTETensor weight_grad, int accumulate_weight_grad, NVTETensor workspace,
-    NVTE_Activation_Type activation, const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
+    NVTE_Activation_Type activation, const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream,
+    NVTETensor grad_expert_out_bf16 = nullptr);
 
 /*! \brief Backward of nvte_ep_dispatch_gemm_fwd: the first GEMM's data and weight gradients, the
  *         backward combine overlapping the weight gradient, or the data gradient without one.
@@ -273,7 +274,12 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
                                NVTETensor grad_tokens, NVTETensor grad_topk_weights,
                                NVTETensor weight_grad, int accumulate_weight_grad,
                                NVTETensor workspace, const NVTEEpLayerConfig* layer_cfg,
-                               cudaStream_t stream);
+                               cudaStream_t stream,
+                               const NVTETensor wgrad2_grad = nullptr,
+                               const NVTETensor wgrad2_input = nullptr,
+                               NVTETensor weight_grad2 = nullptr,
+                               int accumulate_weight_grad2 = 0,
+                               cudaEvent_t dgrad_event = nullptr);
 
 /*! \brief Return the byte size of the caller-owned workspace that fits every call of the group.
  *         Queryable once the EP group is bootstrapped. It only queries the GEMM workspace

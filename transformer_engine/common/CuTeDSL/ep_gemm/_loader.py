@@ -29,10 +29,36 @@ SF_VEC_SIZE = 32
 # cuDNN frontend package holding the EP grouped GEMM kernels.
 _PKG = "cudnn.gemm.cutedsl.grouped"
 
+# Active GLU activation of the EP grouped GEMMs (one per process; C++ cache is not keyed by it).
+_GLU = {"activation": ("swiglu", None, None), "used": False}
+
+
+def set_glu_activation(activation: str = "swiglu", beta1=None, beta2=None) -> None:
+    """Select the FC1 GLU (``"swiglu"``, or ``"situglu"`` with its betas) of the EP grouped GEMMs."""
+    if activation == "swiglu":
+        new = ("swiglu", None, None)
+    elif activation == "situglu":
+        new = ("situglu", float(beta1), float(beta2))
+    else:
+        raise NotImplementedError(f"EP grouped GEMM GLU {activation!r}: swiglu or situglu")
+    if new != _GLU["activation"] and _GLU["used"]:
+        raise RuntimeError(
+            f"EP grouped GEMM GLU {new} requested after kernels were built for {_GLU['activation']};"
+            " one GLU per process."
+        )
+    _GLU["activation"] = new
+
+
+def glu_activation():
+    """Return ``(activation, beta1, beta2)`` for the EP grouped GEMMs and lock it in."""
+    _GLU["used"] = True
+    return _GLU["activation"]
+
 # Dotted path within _PKG for each module name the kernels load.
 _MODULE_PATHS = {
     "moe_utils": "moe_utils",
     "moe_kernel_helpers": "moe_kernel_helpers",
+    "moe_streaming_input_block_tile_scheduler": "moe_streaming_input_block_tile_scheduler",
     "moe_streaming_output_chunk_tile_scheduler": "moe_streaming_output_chunk_tile_scheduler",
     # MXFP8 kernels (the BF16 path does not load these).
     "moe_blockscaled_grouped_gemm_quant_sm100": "quant.grouped_gemm_quant",
@@ -178,6 +204,26 @@ def fp8_fake(shape, order):
     return fake_tensor(cutlass.Float8E4M3FN, shape, order, 16)
 
 
+def device_smem_optin():
+    """Opt-in shared memory per block of the current CUDA device, in bytes."""
+    from cuda.bindings import runtime as cudart  # pylint: disable=import-outside-toplevel
+
+    err, device = cudart.cudaGetDevice()
+    assert err == cudart.cudaError_t.cudaSuccess, err
+    err, smem = cudart.cudaDeviceGetAttribute(
+        cudart.cudaDeviceAttr.cudaDevAttrMaxSharedMemoryPerBlockOptin, device
+    )
+    assert err == cudart.cudaError_t.cudaSuccess, err
+    return smem
+
+
+def ptrs_fake(experts):
+    """Fake int64[experts] device pointer table for discrete weights or weight gradients."""
+    import cutlass  # pylint: disable=import-outside-toplevel
+
+    return fake_tensor(cutlass.Int64, (experts,), (0,), 8)
+
+
 def scale_fake(rows, cols):
     """Fake E8M0 scales of a [rows, cols] MXFP8 operand, compact or GEMM-swizzled."""
     import cutlass  # pylint: disable=import-outside-toplevel
@@ -185,7 +231,7 @@ def scale_fake(rows, cols):
     return fake_tensor(cutlass.Float8E8M0FNU, (rows * cols // SF_VEC_SIZE,), (0,), 16)
 
 
-def blockscaled_kwargs(num_experts):
+def blockscaled_kwargs(num_experts, discrete_weight=False):
     """Constructor arguments shared by the MXFP8 kernels."""
     import cutlass  # pylint: disable=import-outside-toplevel
 
@@ -198,7 +244,9 @@ def blockscaled_kwargs(num_experts):
         "cluster_shape_mn": CLUSTER_MN,
         "vectorized_f32": False,
         "expert_cnt": num_experts,
-        "weight_mode": moe_utils.MoEWeightMode.DENSE,
+        "weight_mode": (
+            moe_utils.MoEWeightMode.DISCRETE if discrete_weight else moe_utils.MoEWeightMode.DENSE
+        ),
         "use_dynamic_sched": True,
     }
 

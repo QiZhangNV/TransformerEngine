@@ -197,6 +197,10 @@ struct EpDispatchGemmConfig {
   // The GLU gate and up are whole halves of the GEMM output instead of alternating 32-column
   // blocks.
   bool glu_gate_then_up = false;
+  // Per-expert weight pointer tables int64[E] instead of contiguous [E, ...].
+  bool discrete_weight = false;
+  // DISCRETE: launch helper_kernel only to write per-expert TMA descriptors, no main GEMM.
+  bool descriptors_only = false;
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -206,7 +210,7 @@ struct EpDispatchGemmConfig {
                            static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
                            backward, static_cast<int64_t>(scaling_mode),
                            static_cast<int64_t>(token_alignment), device_layout, d_col, h,
-                           deterministic, glu_gate_then_up);
+                           deterministic, glu_gate_then_up, discrete_weight, descriptors_only);
   }
 
   std::string to_key() const { return config_key("ep_dispatch_gemm", args()); }
@@ -237,6 +241,10 @@ struct EpCombineGemmConfig {
   size_t token_alignment;        // rows per expert slab are a multiple of it
   // Clusters launched, 0: num_clusters. Those past num_clusters stop after the first chunk.
   int grid_clusters = 0;
+  // Per-expert weight pointer tables int64[E] instead of contiguous [E, ...].
+  bool discrete_weight = false;
+  // DISCRETE: launch helper_kernel only to write per-expert TMA descriptors, no main GEMM.
+  bool descriptors_only = false;
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -246,7 +254,8 @@ struct EpCombineGemmConfig {
                            static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
                            static_cast<int64_t>(n_chunk), dependents_at_entry, backward,
                            static_cast<int64_t>(scaling_mode),
-                           static_cast<int64_t>(token_alignment), grid_clusters);
+                           static_cast<int64_t>(token_alignment), grid_clusters, discrete_weight,
+                           descriptors_only);
   }
 
   std::string to_key() const { return config_key("ep_combine_gemm", args()); }
@@ -266,6 +275,7 @@ struct EpCombineGemmConfig {
 struct EpWgradConfig {
   static constexpr const char *kEntrypointName = "get_ep_wgrad_function";
   static constexpr const char *kLayoutName = "get_ep_wgrad_workspace_layout";
+  static constexpr const char *kReadsDescriptorsName = "get_ep_wgrad_reads_descriptors";
 
   size_t rows;  // receive capacity
   size_t m;     // rows of each expert's weight gradient
@@ -279,6 +289,8 @@ struct EpWgradConfig {
   NVTEScalingMode scaling_mode;  // operand scaling: delayed for BF16, MXFP8 1D for MXFP8
   size_t token_alignment;        // rows per expert slab are a multiple of it
   size_t routed_tokens;          // rows a rank receives at capacity under uniform routing, unpadded
+  bool discrete_weight = false;  // per-expert weight_grad pointers int64[E]
+  bool descriptors_only = false;  // write per-expert descriptors only, no main GEMM
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -289,7 +301,7 @@ struct EpWgradConfig {
         static_cast<int64_t>(num_experts), num_clusters, fp32_out, accumulate,
         wait_primary_at_start, static_cast<int64_t>(signal_unit_tokens),
         static_cast<int64_t>(scaling_mode), static_cast<int64_t>(token_alignment),
-        static_cast<int64_t>(routed_tokens));
+        static_cast<int64_t>(routed_tokens), discrete_weight, descriptors_only);
   }
 
   std::string to_key() const { return config_key("ep_wgrad", args()); }
@@ -302,6 +314,45 @@ struct EpWgradConfig {
 
   // total_bytes and the byte offset of the claim counter.
   std::optional<WorkspaceLayout> workspace_layout() const { return query_layout(*this); }
+
+  // Whether launches of this configuration read per-expert descriptors built by descriptors_only.
+  bool reads_descriptors() const {
+    static auto &cache = KeyedCache<bool>::create();
+    auto cached = cache.get(to_key(), [&]() -> std::optional<bool> {
+      auto res = call_entry(kReadsDescriptorsName, *this);
+      if (!res.has_value()) {
+        return std::nullopt;
+      }
+      return res->template try_cast<bool>();
+    });
+    return cached.value_or(discrete_weight);
+  }
+};
+
+// Receive quantizer: MXFP8 of the BF16 rows a dispatch delivers, slot by slot ahead of the GEMM.
+struct EpQuantizeConfig {
+  static constexpr const char *kEntrypointName = "get_ep_quantize_function";
+
+  size_t rows;         // receive capacity
+  size_t cols;         // hidden columns
+  size_t num_experts;  // local experts
+  size_t slot_rows;    // rows per dispatch flag
+  int num_ctas;        // persistent CTAs, one per SM
+  bool columnwise = false;
+
+  auto args() const {
+    return std::make_tuple(static_cast<int64_t>(rows), static_cast<int64_t>(cols),
+                           static_cast<int64_t>(num_experts), static_cast<int64_t>(slot_rows),
+                           num_ctas, columnwise);
+  }
+
+  std::string to_key() const { return config_key("ep_quantize", args()); }
+
+  bool retrieve_func_from_python(const std::string &fn_name) const {
+    return retrieve_from_python(*this, fn_name);
+  }
+
+  std::optional<tvm::ffi::Function> get_kernel() const { return get_cached_kernel(*this); }
 };
 
 }  // namespace ep
