@@ -50,7 +50,7 @@ from ._loader import (
     register_function,
 )
 
-# Warps per CTA; each claims and quantizes units on its own.
+# Max warps per CTA (1024 threads); each claims and quantizes units on its own.
 NUM_WARPS = 32
 # BF16 values a lane reads per access (16 bytes), and the lanes that share a scale block.
 VEC = 8
@@ -58,15 +58,11 @@ BLOCK_LANES = SF_VEC_SIZE // VEC
 # Columns of a row that one warp access covers, and its bytes.
 CHUNK_COLUMNS = 32 * VEC
 CHUNK_BYTES = 2 * CHUNK_COLUMNS
-# Most chunks of a segment (the part of a row a warp stages in shared memory at a time), and the
-# stages of a warp: 32 warps x 2 stages x 7 chunks of 512 bytes fit an SM's shared memory.
-MAX_SEGMENT_CHUNKS = 7
+# Stages of a warp's cp.async pipeline for rowwise quantization.
 STAGES = 2
 # Rows of a claimed unit.
 UNIT_ROWS = 32
-# Columnwise: warps per CTA, each staging a tile of UNIT_ROWS x CHUNK_COLUMNS (16 KB), and the
-# commit groups of a tile's rows.
-COL_WARPS = 14
+# Columnwise: commit groups of a tile's rows (each warp stages a UNIT_ROWS x CHUNK_COLUMNS tile).
 TILE_GROUPS = 4
 # fp32(1 / 448), the reciprocal of the largest E4M3 value.
 E4M3_MAX_RCP = 1.0 / 448.0
@@ -92,17 +88,24 @@ class _Mxfp8RowQuantKernel:
     def __init__(self, cfg: Mxfp8RowQuantConfig, smem_bytes: int):
         self.cfg = cfg
         self.smem_bytes = smem_bytes
-        # Chunks of a segment: the most, up to MAX_SEGMENT_CHUNKS, that divide a row.
-        row_chunks = cfg.cols // CHUNK_COLUMNS
-        self.segment_chunks = max(
-            c for c in range(1, min(row_chunks, MAX_SEGMENT_CHUNKS) + 1) if row_chunks % c == 0
-        )
+        chunks = cfg.cols // CHUNK_COLUMNS
         self.units_per_slot = cfg.slot_rows // UNIT_ROWS
         if cfg.columnwise:
-            self.num_warps = COL_WARPS
+            # A warp stages one tile of its unit (UNIT_ROWS x CHUNK_COLUMNS = 16 KB) at a time.
             self.warp_bytes = UNIT_ROWS * CHUNK_BYTES
+            self.num_warps = min(NUM_WARPS, smem_bytes // self.warp_bytes)
+            assert self.num_warps >= 1, (cfg, smem_bytes)
+            self.segment_chunks = 1
         else:
-            self.num_warps = NUM_WARPS
+            # Rowwise: fit as many 512B chunks per stage as possible for NUM_WARPS warps
+            # (fall back to fewer warps if smem_bytes is too small for 1 chunk across NUM_WARPS).
+            min_warp_bytes = STAGES * CHUNK_BYTES
+            self.num_warps = min(NUM_WARPS, smem_bytes // min_warp_bytes)
+            assert self.num_warps >= 1, (cfg, smem_bytes)
+            max_seg = smem_bytes // (self.num_warps * min_warp_bytes)
+            self.segment_chunks = max(
+                c for c in range(1, min(chunks, max_seg) + 1) if chunks % c == 0
+            )
             self.warp_bytes = STAGES * self.segment_chunks * CHUNK_BYTES
         assert self.num_warps * self.warp_bytes <= smem_bytes, (cfg, smem_bytes)
         scheduler = import_gemm_modules("moe_streaming_input_block_tile_scheduler")[0]
