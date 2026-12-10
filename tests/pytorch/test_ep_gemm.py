@@ -239,7 +239,11 @@ def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class
         assert isinstance(wgrad_gemm.build_kernel(wgrad_gemm._config(*args)), kernel_class)
     name = f"test_ep_wgrad_{rows}_{n}_{int(mxfp8)}_{int(fp32_out)}_{int(accumulate)}"
     assert wgrad_gemm.get_ep_wgrad_function(name, *args)
-    launch = tvm_ffi.get_global_func(name)
+    launches = [tvm_ffi.get_global_func(name)]
+    if wgrad_gemm.get_ep_wgrad_reads_descriptors(*args):
+        desc_args = (rows, m, n, experts, 1, fp32_out, accumulate, False, 0, mxfp8, TILE, routed, False, True)
+        assert wgrad_gemm.get_ep_wgrad_function(name + "_desc", *desc_args)
+        launches.insert(0, tvm_ffi.get_global_func(name + "_desc"))
 
     gen = torch.Generator(device=device).manual_seed(7)
     dtype = torch.float8_e4m3fn if mxfp8 else torch.bfloat16
@@ -264,12 +268,13 @@ def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class
     counter = torch.zeros(1, dtype=torch.int32, device=device)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
     if mxfp8:
-        launch(
-            grad, x, _unit_e8m0(rows * m // 32, device), _unit_e8m0(rows * n // 32, device),
-            weight_grad, ends, workspace, counter, stream,
-        )  # fmt: skip
+        sfa = _unit_e8m0(rows * m // 32, device)
+        sfb = _unit_e8m0(rows * n // 32, device)
+        for fn in launches:
+            fn(grad, x, sfa, sfb, weight_grad, ends, workspace, counter, stream)
     else:
-        launch(grad, x, weight_grad, ends, workspace, counter, stream)
+        for fn in launches:
+            fn(grad, x, weight_grad, ends, workspace, counter, stream)
     torch.cuda.synchronize()
     base = init if accumulate else torch.zeros_like(init)
     return grad.float(), x.float(), base, weight_grad.float()
