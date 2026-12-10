@@ -1110,7 +1110,7 @@ def validate_grouped_mlp_dims(fc1, activation_op, fc2, *, allow_gate_then_up=Fal
         and activation_op.glu_interleave_size != 32
         and not (
             allow_gate_then_up
-            and isinstance(activation_op, ScaledSwiGLU)
+            and isinstance(activation_op, (ScaledSwiGLU, ScaledSiTUGLU))
             and activation_op.glu_interleave_size is None
         )
     ):
