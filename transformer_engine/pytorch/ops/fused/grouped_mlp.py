@@ -1216,7 +1216,8 @@ def fuse_grouped_mlp_ops(
         else:
             try:
                 allow_gate_then_up = (
-                    isinstance(window[1], ScaledSwiGLU) and window[1].glu_interleave_size is None
+                    isinstance(window[1], (ScaledSwiGLU, ScaledSiTUGLU))
+                    and window[1].glu_interleave_size is None
                 )
                 if allow_gate_then_up and recipe.nvfp4():
                     sf_override = "e5m3" if recipe.fp8_format == RecipeFormat.UE5M3 else None
